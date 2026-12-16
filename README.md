@@ -28,3 +28,9 @@ Works **completely independently on the phone** — no PC, no USB cable, and no 
 gradle assembleDebug
 ```
 Output APK: `app/build/outputs/apk/debug/app-debug.apk`
+
+For signed Release APK and Play Store AAB (requires `keystore.properties` pointing to your `.jks` keystore):
+```bash
+gradle assembleRelease bundleRelease
+```
+

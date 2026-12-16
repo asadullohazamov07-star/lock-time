@@ -10,4 +10,6 @@ captures/
 .cxx/
 *.jks
 *.keystore
+keystore.properties
+release/
 !debug.keystore
