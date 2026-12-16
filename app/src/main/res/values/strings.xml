@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Lock Time</string>
+    <string name="accessibility_service_label">Lock Time Mukammal Himoya</string>
+    <string name="accessibility_service_desc">Qulf faol bo\'lganda Home, So\'nggi ilovalar va bildirishnomalar paneli orqali chetlab o\'tishni bloklaydi.</string>
+    <string name="device_admin_desc">Ekran bir bosishda qulflanishi va ruxsatsiz o\'chirishdan himoya uchun.</string>
+</resources>
