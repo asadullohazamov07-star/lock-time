@@ -48,7 +48,7 @@ public class LockMonitorService extends Service {
                         prefs.setLocked(true);
                         prefs.addLog("log_locked", "");
                     }
-                    LockOverlayManager.show(context, false);
+                    LockOverlayManager.lockAndShow(context, false);
                 }
             } else if (Intent.ACTION_SCREEN_ON.equals(action)
                     || Intent.ACTION_USER_PRESENT.equals(action)) {
@@ -59,6 +59,9 @@ public class LockMonitorService extends Service {
                     || Intent.ACTION_TIME_CHANGED.equals(action)
                     || Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
                 LockOverlayManager.notifyTimeChanged();
+                if (prefs.isEnabled() && prefs.isLocked() && !LockOverlayManager.isShowing()) {
+                    LockOverlayManager.show(context, false);
+                }
                 Intent local = new Intent(ACTION_TIME_UPDATED_LOCAL);
                 local.setPackage(getPackageName());
                 sendBroadcast(local);
@@ -83,11 +86,11 @@ public class LockMonitorService extends Service {
         String action = intent != null ? intent.getAction() : ACTION_START;
 
         if (ACTION_TEST_LOCK.equals(action)) {
-            LockOverlayManager.show(this, true);
+            LockOverlayManager.lockAndShow(this, true);
         } else if (ACTION_LOCK_NOW.equals(action)) {
             prefs.setLocked(true);
             prefs.addLog("log_locked", "Manual");
-            LockOverlayManager.show(this, false);
+            LockOverlayManager.lockAndShow(this, false);
             lockHardwareScreenIfAdmin();
         } else if (prefs.isEnabled() && prefs.isLocked()) {
             LockOverlayManager.show(this, false);

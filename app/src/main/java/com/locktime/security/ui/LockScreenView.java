@@ -73,6 +73,9 @@ public class LockScreenView extends FrameLayout {
     private boolean unlocking = false;
     private boolean appGateMode = false;
     private int currentDotCapacity = 4;
+    private GradientDrawable keyNormalDrawable;
+    private GradientDrawable keyPressedDrawable;
+    private int keySizePx;
 
     private final Runnable tickRunnable = new Runnable() {
         @Override
@@ -97,6 +100,12 @@ public class LockScreenView extends FrameLayout {
         setClickable(true);
         requestFocus();
 
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        float density = getResources().getDisplayMetrics().density;
+        float heightDp = screenH / Math.max(1f, density);
+        int keyDp = heightDp < 680 ? 60 : (heightDp < 780 ? 68 : 74);
+        keySizePx = dp(keyDp);
+
         buildUi();
         refreshThemeAndConfig();
     }
@@ -112,11 +121,27 @@ public class LockScreenView extends FrameLayout {
         resetInputState(false);
     }
 
+    public void resetForNewLock() {
+        animate().cancel();
+        setAlpha(1f);
+        setScaleX(1f);
+        setScaleY(1f);
+        unlocking = false;
+        masterPinMode = false;
+        refreshThemeAndConfig();
+        requestFocus();
+    }
+
     public void refreshThemeAndConfig() {
         this.theme = LockTheme.get(prefs.getThemeIndex());
+        keyNormalDrawable = makeCircleKeyDrawable(false);
+        keyPressedDrawable = makeCircleKeyDrawable(true);
+        for (TextView btn : keyButtons) {
+            btn.setBackground(keyNormalDrawable);
+        }
         backdropView.setTheme(theme);
         if (badgeText != null) {
-            badgeText.setText(testMode ? "TEST LOCK" : "LOCK TIME");
+            badgeText.setText(appGateMode ? "APP LOCK" : (testMode ? "TEST LOCK" : "LOCK TIME"));
             badgeText.setTextColor(theme.accent);
         }
         if (secondsText != null) {
@@ -126,6 +151,7 @@ public class LockScreenView extends FrameLayout {
             boolean showMasterOption = prefs.hasMasterPin();
             modeToggleBtn.setVisibility(showMasterOption ? VISIBLE : INVISIBLE);
         }
+        masterPinMode = false;
         resetInputState(false);
         updateClockAndState();
     }
@@ -183,7 +209,7 @@ public class LockScreenView extends FrameLayout {
 
         clockText = new TextView(ctx);
         clockText.setText("00:00");
-        clockText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 68);
+        clockText.setTextSize(TypedValue.COMPLEX_UNIT_SP, keySizePx < dp(68) ? 56 : 68);
         clockText.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
         clockText.setTextColor(Color.WHITE);
         clockText.setLetterSpacing(-0.02f);
@@ -251,19 +277,24 @@ public class LockScreenView extends FrameLayout {
                 {"7", "8", "9"}
         };
 
+        keyNormalDrawable = makeCircleKeyDrawable(false);
+        keyPressedDrawable = makeCircleKeyDrawable(true);
+        int rowGap = keySizePx < dp(68) ? dp(10) : dp(14);
+        int colGap = keySizePx < dp(68) ? dp(18) : dp(22);
+
         for (String[] rowDigits : rows) {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
                     LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-            rLp.bottomMargin = dp(14);
+            rLp.bottomMargin = rowGap;
             keypad.addView(row, rLp);
 
             for (int c = 0; c < rowDigits.length; c++) {
                 View key = createDigitKey(rowDigits[c]);
-                LinearLayout.LayoutParams kLp = new LinearLayout.LayoutParams(dp(74), dp(74));
-                if (c < 2) kLp.rightMargin = dp(22);
+                LinearLayout.LayoutParams kLp = new LinearLayout.LayoutParams(keySizePx, keySizePx);
+                if (c < 2) kLp.rightMargin = colGap;
                 row.addView(key, kLp);
             }
         }
@@ -280,21 +311,21 @@ public class LockScreenView extends FrameLayout {
         modeToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         modeToggleBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         modeToggleBtn.setTextColor(Color.parseColor("#E2E8F0"));
-        modeToggleBtn.setBackground(makePillDrawable(Color.parseColor("#18FFFFFF"), Color.parseColor("#33FFFFFF"), dp(37)));
+        modeToggleBtn.setBackground(makePillDrawable(Color.parseColor("#18FFFFFF"), Color.parseColor("#33FFFFFF"), keySizePx / 2));
         modeToggleBtn.setOnClickListener(v -> toggleMasterMode());
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(dp(74), dp(74));
-        leftLp.rightMargin = dp(22);
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(keySizePx, keySizePx);
+        leftLp.rightMargin = colGap;
         bottomRow.addView(modeToggleBtn, leftLp);
 
         // Center: 0
         View zeroKey = createDigitKey("0");
-        LinearLayout.LayoutParams zeroLp = new LinearLayout.LayoutParams(dp(74), dp(74));
-        zeroLp.rightMargin = dp(22);
+        LinearLayout.LayoutParams zeroLp = new LinearLayout.LayoutParams(keySizePx, keySizePx);
+        zeroLp.rightMargin = colGap;
         bottomRow.addView(zeroKey, zeroLp);
 
-        // Right: Delete + (in Master PIN mode, Confirm button below or side)
+        // Right: Delete
         TextView delBtn = createActionKey("⌫", () -> onDeletePressed());
-        LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(dp(74), dp(74));
+        LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(keySizePx, keySizePx);
         bottomRow.addView(delBtn, delLp);
 
         // Confirm pill for Master PIN mode (since Master PIN is 4-8 digits)
@@ -330,17 +361,17 @@ public class LockScreenView extends FrameLayout {
         btn.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         btn.setTextColor(Color.WHITE);
         btn.setGravity(Gravity.CENTER);
-        btn.setBackground(makeCircleKeyDrawable(false));
+        btn.setBackground(keyNormalDrawable);
         keyButtons.add(btn);
 
         btn.setOnTouchListener((v, event) -> {
             if (event.getAction() == MotionEvent.ACTION_DOWN) {
                 v.animate().scaleX(0.91f).scaleY(0.91f).setDuration(70).start();
-                v.setBackground(makeCircleKeyDrawable(true));
+                v.setBackground(keyPressedDrawable);
             } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
                 v.animate().scaleX(1f).scaleY(1f).setDuration(140)
                         .setInterpolator(new OvershootInterpolator(1.6f)).start();
-                v.setBackground(makeCircleKeyDrawable(false));
+                v.setBackground(keyNormalDrawable);
             }
             return false;
         });
@@ -355,15 +386,15 @@ public class LockScreenView extends FrameLayout {
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         btn.setTextColor(Color.WHITE);
         btn.setGravity(Gravity.CENTER);
-        btn.setBackground(makeCircleKeyDrawable(false));
+        btn.setBackground(keyNormalDrawable);
 
         btn.setOnTouchListener((v, event) -> {
             if (event.getAction() == MotionEvent.ACTION_DOWN) {
                 v.animate().scaleX(0.91f).scaleY(0.91f).setDuration(70).start();
-                v.setBackground(makeCircleKeyDrawable(true));
+                v.setBackground(keyPressedDrawable);
             } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
                 v.animate().scaleX(1f).scaleY(1f).setDuration(140).start();
-                v.setBackground(makeCircleKeyDrawable(false));
+                v.setBackground(keyNormalDrawable);
             }
             return false;
         });
@@ -433,6 +464,7 @@ public class LockScreenView extends FrameLayout {
 
     private void onDigitPressed(String digit) {
         if (unlocking) return;
+        updateClockAndState();
         long cooldown = prefs.getRemainingCooldownSeconds();
         if (cooldown > 0) {
             shakeDots();
@@ -476,10 +508,12 @@ public class LockScreenView extends FrameLayout {
     private void verifyTimeAttempt() {
         String candidate = enteredPin.toString();
         Calendar now = Calendar.getInstance();
+        updateClockAndState();
         if (TimePasswordEngine.matchesTimePassword(prefs, candidate, now)) {
             triggerSuccessUnlock(false);
         } else {
-            triggerWrongAttempt(candidate);
+            // Never log raw PIN digits in security logs
+            triggerWrongAttempt("TIME:" + candidate.length() + "d");
         }
     }
 
@@ -585,8 +619,13 @@ public class LockScreenView extends FrameLayout {
         BatteryManager bm = (BatteryManager) getContext().getSystemService(Context.BATTERY_SERVICE);
         if (bm != null) {
             int pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
-            boolean charging = bm.isCharging();
-            batteryText.setText((charging ? "⚡ " : "") + pct + "%");
+            if (pct >= 0 && pct <= 100) {
+                boolean charging = bm.isCharging();
+                batteryText.setText((charging ? "⚡ " : "") + pct + "%");
+                batteryText.setVisibility(VISIBLE);
+            } else {
+                batteryText.setVisibility(INVISIBLE);
+            }
         }
 
         // Cooldown countdown refresh

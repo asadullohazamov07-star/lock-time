@@ -52,6 +52,8 @@ public class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private FrameLayout rootContainer;
     private boolean sessionAuthenticated = false;
+    private boolean leavingForSettings = false;
+    private boolean suppressSwitchEvent = false;
     private boolean pinRevealed = true;
 
     // Live dashboard widgets
@@ -95,6 +97,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        leavingForSettings = false;
+        if (prefs.isEnabled() && prefs.isRequirePinForApp() && !sessionAuthenticated) {
+            showAppGate();
+            return;
+        }
         if (sessionAuthenticated) {
             renderDashboard();
             handler.removeCallbacks(liveTicker);
@@ -106,6 +113,26 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         handler.removeCallbacks(liveTicker);
+        if (livePasswordView != null && prefs.isEnabled() && prefs.isRequirePinForApp()) {
+            livePasswordView.setText("••••");
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (!leavingForSettings && !isChangingConfigurations()
+                && prefs.isEnabled() && prefs.isRequirePinForApp()) {
+            sessionAuthenticated = false;
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_POST_NOTIF && sessionAuthenticated) {
+            renderDashboard();
+        }
     }
 
     private void showAppGate() {
@@ -348,8 +375,12 @@ public class MainActivity extends Activity {
         swTextCol.addView(swDesc);
 
         masterEnableSwitch = new Switch(this);
+        suppressSwitchEvent = true;
         masterEnableSwitch.setChecked(prefs.isEnabled());
-        masterEnableSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> handleMasterToggle(isChecked));
+        suppressSwitchEvent = false;
+        masterEnableSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (!suppressSwitchEvent) handleMasterToggle(isChecked);
+        });
         switchRow.addView(masterEnableSwitch);
 
         // Action buttons: Test Lock | Lock Now
@@ -364,9 +395,10 @@ public class MainActivity extends Activity {
                 LangManager.get(lang, "test_lock_btn"),
                 Color.parseColor("#1E293B"), Color.WHITE, Color.parseColor("#475569"));
         testBtn.setOnClickListener(v -> {
-            Intent i = new Intent(this, LockMonitorService.class);
-            i.setAction(LockMonitorService.ACTION_TEST_LOCK);
-            startServiceCompat(i);
+            leavingForSettings = true;
+            Intent i = new Intent(this, LockActivity.class);
+            i.putExtra(LockActivity.EXTRA_TEST_MODE, true);
+            startActivity(i);
         });
         LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
         tLp.rightMargin = dp(10);
@@ -381,12 +413,18 @@ public class MainActivity extends Activity {
                 openOverlayPermission();
                 return;
             }
+            if (!prefs.hasMasterPin()) {
+                Toast.makeText(this, LangManager.get(lang, "need_master_msg"), Toast.LENGTH_LONG).show();
+                showMasterPinDialog(true);
+                return;
+            }
             if (!prefs.isEnabled()) {
                 prefs.setEnabled(true);
             }
             Intent i = new Intent(this, LockMonitorService.class);
             i.setAction(LockMonitorService.ACTION_LOCK_NOW);
             startServiceCompat(i);
+            renderDashboard();
         });
         btnRow.addView(lockNowBtn, new LinearLayout.LayoutParams(0, dp(46), 1f));
 
@@ -407,13 +445,17 @@ public class MainActivity extends Activity {
         String lang = prefs.getLang();
         if (wantEnable) {
             if (!Settings.canDrawOverlays(this)) {
+                suppressSwitchEvent = true;
                 masterEnableSwitch.setChecked(false);
+                suppressSwitchEvent = false;
                 Toast.makeText(this, LangManager.get(lang, "need_overlay_msg"), Toast.LENGTH_LONG).show();
                 openOverlayPermission();
                 return;
             }
             if (!prefs.hasMasterPin()) {
+                suppressSwitchEvent = true;
                 masterEnableSwitch.setChecked(false);
+                suppressSwitchEvent = false;
                 Toast.makeText(this, LangManager.get(lang, "need_master_msg"), Toast.LENGTH_LONG).show();
                 showMasterPinDialog(true);
                 return;
@@ -619,7 +661,7 @@ public class MainActivity extends Activity {
         addPermRow(card, LangManager.get(lang, "perm_access"),
                 accessActive,
                 LangManager.get(lang, accessActive ? "granted" : "missing"),
-                v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                v -> launchExternalSettings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
 
         // 6. OEM Auto-start / Background protection (TECNO HiOS etc.)
         addPermRow(card, LangManager.get(lang, "perm_autostart"),
@@ -633,9 +675,9 @@ public class MainActivity extends Activity {
                 LangManager.get(lang, "open_settings"),
                 v -> {
                     try {
-                        startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
+                        launchExternalSettings(new Intent(Settings.ACTION_SECURITY_SETTINGS));
                     } catch (Exception e) {
-                        startActivity(new Intent(Settings.ACTION_SETTINGS));
+                        launchExternalSettings(new Intent(Settings.ACTION_SETTINGS));
                     }
                 });
 
@@ -823,20 +865,43 @@ public class MainActivity extends Activity {
         EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         input.setHint(LangManager.get(lang, "master_hint"));
+        input.setHintTextColor(Color.parseColor("#64748B"));
+        input.setTextColor(Color.WHITE);
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setBackground(makeCardDrawable(Color.parseColor("#0E172A"), Color.parseColor("#334155"), dp(10)));
         input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(8)});
 
+        EditText confirm = new EditText(this);
+        confirm.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        confirm.setHint(LangManager.get(lang, "master_confirm_hint"));
+        confirm.setHintTextColor(Color.parseColor("#64748B"));
+        confirm.setTextColor(Color.WHITE);
+        confirm.setPadding(dp(12), dp(10), dp(12), dp(10));
+        confirm.setBackground(makeCardDrawable(Color.parseColor("#0E172A"), Color.parseColor("#334155"), dp(10)));
+        confirm.setFilters(new InputFilter[]{new InputFilter.LengthFilter(8)});
+
         LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
         wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
         wrap.addView(input, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = dp(10);
+        wrap.addView(confirm, cLp);
 
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(LangManager.get(lang, "set_master_btn"))
                 .setView(wrap)
                 .setPositiveButton(LangManager.get(lang, "save_btn"), (d, which) -> {
                     String digits = TimePasswordEngine.sanitizeDigits(input.getText().toString());
+                    String confirmDigits = TimePasswordEngine.sanitizeDigits(confirm.getText().toString());
                     if (digits.length() < 4 || digits.length() > 8) {
                         Toast.makeText(this, LangManager.get(lang, "master_invalid_len"), Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (!digits.equals(confirmDigits)) {
+                        Toast.makeText(this, LangManager.get(lang, "master_mismatch"), Toast.LENGTH_LONG).show();
                         return;
                     }
                     prefs.setMasterPin(digits);
@@ -844,6 +909,7 @@ public class MainActivity extends Activity {
                     if (enableAfterSave && Settings.canDrawOverlays(this)) {
                         prefs.setEnabled(true);
                         LockMonitorService.ensureStarted(this);
+                        requestPostNotificationsIfNeeded();
                     }
                     renderDashboard();
                 })
@@ -851,15 +917,20 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private void openOverlayPermission() {
-        Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:" + getPackageName()));
+    private void launchExternalSettings(Intent i) {
+        leavingForSettings = true;
         startActivity(i);
+    }
+
+    private void openOverlayPermission() {
+        launchExternalSettings(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + getPackageName())));
     }
 
     private void requestPostNotificationsIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                leavingForSettings = true;
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIF);
             }
         }
@@ -872,11 +943,10 @@ public class MainActivity extends Activity {
 
     private void requestIgnoreBatteryOptimization() {
         try {
-            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:" + getPackageName()));
-            startActivity(i);
+            launchExternalSettings(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
         } catch (Exception e) {
-            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            launchExternalSettings(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
         }
     }
 
@@ -892,7 +962,7 @@ public class MainActivity extends Activity {
         i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin);
         i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
                 LangManager.get(prefs.getLang(), "perm_admin"));
-        startActivity(i);
+        launchExternalSettings(i);
     }
 
     private boolean isAccessibilityEnabled() {
@@ -923,7 +993,7 @@ public class MainActivity extends Activity {
         for (Intent candidate : oemIntents) {
             try {
                 if (getPackageManager().resolveActivity(candidate, 0) != null) {
-                    startActivity(candidate);
+                    launchExternalSettings(candidate);
                     return;
                 }
             } catch (Exception ignored) {
@@ -931,7 +1001,7 @@ public class MainActivity extends Activity {
         }
         Intent appInfo = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                 Uri.parse("package:" + getPackageName()));
-        startActivity(appInfo);
+        launchExternalSettings(appInfo);
     }
 
     private void startServiceCompat(Intent i) {

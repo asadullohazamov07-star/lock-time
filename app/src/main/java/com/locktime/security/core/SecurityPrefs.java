@@ -2,6 +2,9 @@ package com.locktime.security.core;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
+import android.os.SystemClock;
+import android.os.UserManager;
 import android.util.Base64;
 
 import org.json.JSONArray;
@@ -18,6 +21,7 @@ import java.util.Locale;
 
 public class SecurityPrefs {
     private static final String PREF_NAME = "lock_time_secure_prefs";
+    private static final long MAX_COOLDOWN_MS = 60_000L;
 
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_IS_LOCKED = "is_locked";
@@ -33,14 +37,32 @@ public class SecurityPrefs {
     private static final String KEY_REQUIRE_APP_PIN = "require_app_pin";
     private static final String KEY_LANG = "lang";
     private static final String KEY_FAILED_ATTEMPTS = "failed_attempts";
-    private static final String KEY_COOLDOWN_UNTIL = "cooldown_until";
+    private static final String KEY_COOLDOWN_UNTIL_ELAPSED = "cooldown_until_elapsed";
     private static final String KEY_LOGS = "security_logs";
+    private static final String KEY_MIGRATED_DE = "migrated_to_de";
 
     private final SharedPreferences prefs;
 
     public SecurityPrefs(Context context) {
-        this.prefs = context.getApplicationContext()
-                .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        Context appCtx = context.getApplicationContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            Context deCtx = appCtx.createDeviceProtectedStorageContext();
+            SharedPreferences dePrefs = deCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            if (!dePrefs.getBoolean(KEY_MIGRATED_DE, false)) {
+                UserManager um = (UserManager) appCtx.getSystemService(Context.USER_SERVICE);
+                if (um != null && um.isUserUnlocked()) {
+                    try {
+                        deCtx.moveSharedPreferencesFrom(appCtx, PREF_NAME);
+                    } catch (Exception ignored) {
+                    }
+                    dePrefs = deCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+                    dePrefs.edit().putBoolean(KEY_MIGRATED_DE, true).apply();
+                }
+            }
+            this.prefs = dePrefs;
+        } else {
+            this.prefs = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        }
     }
 
     public boolean isEnabled() {
@@ -164,26 +186,31 @@ public class SecurityPrefs {
         return prefs.getInt(KEY_FAILED_ATTEMPTS, 0);
     }
 
-    public long getCooldownUntilMs() {
-        return prefs.getLong(KEY_COOLDOWN_UNTIL, 0L);
-    }
-
     public long getRemainingCooldownSeconds() {
-        long diff = getCooldownUntilMs() - System.currentTimeMillis();
+        long until = prefs.getLong(KEY_COOLDOWN_UNTIL_ELAPSED, 0L);
+        if (until <= 0L) return 0L;
+        long now = SystemClock.elapsedRealtime();
+        long diff = until - now;
+        // If device rebooted (elapsedRealtime restarted), clamp/clear stale cooldown
+        if (diff > MAX_COOLDOWN_MS + 5_000L) {
+            prefs.edit().putLong(KEY_COOLDOWN_UNTIL_ELAPSED, 0L).apply();
+            return 0L;
+        }
         return diff > 0 ? (diff + 999) / 1000 : 0;
     }
 
     public int recordFailedAttempt() {
         int attempts = getFailedAttempts() + 1;
-        long cooldownUntil = getCooldownUntilMs();
+        long cooldownUntil = prefs.getLong(KEY_COOLDOWN_UNTIL_ELAPSED, 0L);
+        long now = SystemClock.elapsedRealtime();
         if (attempts >= 10) {
-            cooldownUntil = System.currentTimeMillis() + 60_000L;
+            cooldownUntil = now + 60_000L;
         } else if (attempts >= 5 && attempts % 5 == 0) {
-            cooldownUntil = System.currentTimeMillis() + 30_000L;
+            cooldownUntil = now + 30_000L;
         }
         prefs.edit()
                 .putInt(KEY_FAILED_ATTEMPTS, attempts)
-                .putLong(KEY_COOLDOWN_UNTIL, cooldownUntil)
+                .putLong(KEY_COOLDOWN_UNTIL_ELAPSED, cooldownUntil)
                 .commit();
         return attempts;
     }
@@ -191,7 +218,7 @@ public class SecurityPrefs {
     public void resetFailedAttempts() {
         prefs.edit()
                 .putInt(KEY_FAILED_ATTEMPTS, 0)
-                .putLong(KEY_COOLDOWN_UNTIL, 0L)
+                .putLong(KEY_COOLDOWN_UNTIL_ELAPSED, 0L)
                 .commit();
     }
 

@@ -41,6 +41,8 @@ public final class LangManager {
         put("master_not_set", "Master PIN o'rnatilmagan! O'rnatish tavsiya etiladi", "Мастер-PIN не задан! Рекомендуется установить", "Master PIN not set! Recommended");
         put("set_master_btn", "Master PIN o'rnatish / o'zgartirish", "Задать / изменить Мастер-PIN", "Set / Change Master PIN");
         put("master_hint", "4–8 raqamli zaxira parol", "Резервный пароль (4–8 цифр)", "4–8 digit recovery PIN");
+        put("master_confirm_hint", "Master PIN ni qayta kiriting", "Повторите Мастер-PIN", "Confirm Master PIN");
+        put("master_mismatch", "Master PIN lar mos kelmadi!", "Мастер-PIN не совпадают!", "Master PINs do not match!");
 
         put("sec_permissions", "Tizim ruxsatlari (Mukammal ishlash uchun)", "Системные разрешения", "System Permissions");
         put("perm_overlay", "Ilovalar ustidan ko'rsatish (Majburiy)", "Поверх других окон (Обязательно)", "Display over other apps (Required)");
