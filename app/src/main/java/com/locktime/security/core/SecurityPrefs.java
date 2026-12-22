@@ -16,17 +16,20 @@ import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 public class SecurityPrefs {
     private static final String PREF_NAME = "lock_time_secure_prefs";
-    private static final long MAX_COOLDOWN_MS = 60_000L;
+    private static final long MAX_COOLDOWN_MS = 300_000L;
 
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_IS_LOCKED = "is_locked";
     private static final String KEY_FORMULA_MODE = "formula_mode";
     private static final String KEY_OFFSET_MINUTES = "offset_minutes";
+    private static final String KEY_PIN_SHIFT = "pin_shift";
     private static final String KEY_SECRET_PIN = "secret_pin";
     private static final String KEY_MASTER_HASH = "master_hash";
     private static final String KEY_MASTER_SALT = "master_salt";
@@ -35,6 +38,15 @@ public class SecurityPrefs {
     private static final String KEY_VIBRATE = "vibrate";
     private static final String KEY_LOCK_ON_BOOT = "lock_on_boot";
     private static final String KEY_REQUIRE_APP_PIN = "require_app_pin";
+    private static final String KEY_SCRAMBLE_KEYPAD = "scramble_keypad";
+    private static final String KEY_STEALTH_CLOCK = "stealth_clock";
+    private static final String KEY_INTRUDER_SELFIE = "intruder_selfie";
+    private static final String KEY_ANTI_UNINSTALL = "anti_uninstall";
+    private static final String KEY_BIOMETRIC = "biometric_unlock";
+    private static final String KEY_SENSOR_MONITOR = "sensor_monitor";
+    private static final String KEY_LOCKED_APPS = "locked_apps";
+    private static final String KEY_BLOCKED_SPY_APPS = "blocked_spy_apps";
+    private static final String KEY_TRUSTED_APPS = "trusted_apps";
     private static final String KEY_LANG = "lang";
     private static final String KEY_FAILED_ATTEMPTS = "failed_attempts";
     private static final String KEY_COOLDOWN_UNTIL_ELAPSED = "cooldown_until_elapsed";
@@ -98,12 +110,24 @@ public class SecurityPrefs {
         prefs.edit().putInt(KEY_OFFSET_MINUTES, clamped).apply();
     }
 
+    public int getPinShift() {
+        return prefs.getInt(KEY_PIN_SHIFT, 3);
+    }
+
+    public void setPinShift(int shift) {
+        int clamped = Math.max(1, Math.min(9, shift));
+        prefs.edit().putInt(KEY_PIN_SHIFT, clamped).apply();
+    }
+
     public String getSecretPin() {
-        return prefs.getString(KEY_SECRET_PIN, "77");
+        String raw = prefs.getString(KEY_SECRET_PIN, "");
+        if (raw.isEmpty()) return "77";
+        String dec = KeystoreCrypto.decrypt(raw);
+        return dec.isEmpty() ? "77" : dec;
     }
 
     public void setSecretPin(String pin) {
-        prefs.edit().putString(KEY_SECRET_PIN, pin).apply();
+        prefs.edit().putString(KEY_SECRET_PIN, KeystoreCrypto.encrypt(pin)).apply();
     }
 
     public boolean hasMasterPin() {
@@ -174,6 +198,87 @@ public class SecurityPrefs {
         prefs.edit().putBoolean(KEY_REQUIRE_APP_PIN, require).apply();
     }
 
+    public boolean isScrambleKeypad() {
+        return prefs.getBoolean(KEY_SCRAMBLE_KEYPAD, false);
+    }
+
+    public void setScrambleKeypad(boolean scramble) {
+        prefs.edit().putBoolean(KEY_SCRAMBLE_KEYPAD, scramble).apply();
+    }
+
+    public boolean isStealthClock() {
+        return prefs.getBoolean(KEY_STEALTH_CLOCK, false);
+    }
+
+    public void setStealthClock(boolean stealth) {
+        prefs.edit().putBoolean(KEY_STEALTH_CLOCK, stealth).apply();
+    }
+
+    public boolean isIntruderSelfie() {
+        return prefs.getBoolean(KEY_INTRUDER_SELFIE, false);
+    }
+
+    public void setIntruderSelfie(boolean enabled) {
+        prefs.edit().putBoolean(KEY_INTRUDER_SELFIE, enabled).apply();
+    }
+
+    public boolean isAntiUninstall() {
+        return prefs.getBoolean(KEY_ANTI_UNINSTALL, false);
+    }
+
+    public void setAntiUninstall(boolean enabled) {
+        prefs.edit().putBoolean(KEY_ANTI_UNINSTALL, enabled).apply();
+    }
+
+    public boolean isBiometricEnabled() {
+        return prefs.getBoolean(KEY_BIOMETRIC, false);
+    }
+
+    public void setBiometricEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_BIOMETRIC, enabled).apply();
+    }
+
+    public boolean isSensorMonitorEnabled() {
+        return prefs.getBoolean(KEY_SENSOR_MONITOR, true);
+    }
+
+    public void setSensorMonitorEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_SENSOR_MONITOR, enabled).apply();
+    }
+
+    public Set<String> getLockedApps() {
+        return new HashSet<>(prefs.getStringSet(KEY_LOCKED_APPS, new HashSet<>()));
+    }
+
+    public void setAppLocked(String pkg, boolean locked) {
+        Set<String> set = getLockedApps();
+        if (locked) set.add(pkg);
+        else set.remove(pkg);
+        prefs.edit().putStringSet(KEY_LOCKED_APPS, set).apply();
+    }
+
+    public Set<String> getBlockedSpyApps() {
+        return new HashSet<>(prefs.getStringSet(KEY_BLOCKED_SPY_APPS, new HashSet<>()));
+    }
+
+    public void setSpyAppBlocked(String pkg, boolean blocked) {
+        Set<String> set = getBlockedSpyApps();
+        if (blocked) set.add(pkg);
+        else set.remove(pkg);
+        prefs.edit().putStringSet(KEY_BLOCKED_SPY_APPS, set).apply();
+    }
+
+    public Set<String> getTrustedApps() {
+        return new HashSet<>(prefs.getStringSet(KEY_TRUSTED_APPS, new HashSet<>()));
+    }
+
+    public void setAppTrusted(String pkg, boolean trusted) {
+        Set<String> set = getTrustedApps();
+        if (trusted) set.add(pkg);
+        else set.remove(pkg);
+        prefs.edit().putStringSet(KEY_TRUSTED_APPS, set).apply();
+    }
+
     public String getLang() {
         return prefs.getString(KEY_LANG, LangManager.LANG_UZ);
     }
@@ -191,7 +296,6 @@ public class SecurityPrefs {
         if (until <= 0L) return 0L;
         long now = SystemClock.elapsedRealtime();
         long diff = until - now;
-        // If device rebooted (elapsedRealtime restarted), clamp/clear stale cooldown
         if (diff > MAX_COOLDOWN_MS + 5_000L) {
             prefs.edit().putLong(KEY_COOLDOWN_UNTIL_ELAPSED, 0L).apply();
             return 0L;
@@ -203,10 +307,12 @@ public class SecurityPrefs {
         int attempts = getFailedAttempts() + 1;
         long cooldownUntil = prefs.getLong(KEY_COOLDOWN_UNTIL_ELAPSED, 0L);
         long now = SystemClock.elapsedRealtime();
-        if (attempts >= 10) {
-            cooldownUntil = now + 60_000L;
+        if (attempts >= 15) {
+            cooldownUntil = now + 300_000L; // 5 min
+        } else if (attempts >= 10) {
+            cooldownUntil = now + 120_000L; // 2 min
         } else if (attempts >= 5 && attempts % 5 == 0) {
-            cooldownUntil = now + 30_000L;
+            cooldownUntil = now + 30_000L; // 30 sec
         }
         prefs.edit()
                 .putInt(KEY_FAILED_ATTEMPTS, attempts)
@@ -232,7 +338,7 @@ public class SecurityPrefs {
 
             JSONArray next = new JSONArray();
             next.put(obj);
-            int limit = Math.min(arr.length(), 49);
+            int limit = Math.min(arr.length(), 79);
             for (int i = 0; i < limit; i++) {
                 next.put(arr.get(i));
             }

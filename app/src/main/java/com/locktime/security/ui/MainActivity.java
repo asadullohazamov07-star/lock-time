@@ -9,8 +9,11 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -19,14 +22,17 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.accessibility.AccessibilityManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -38,15 +44,28 @@ import com.locktime.security.core.LangManager;
 import com.locktime.security.core.SecurityPrefs;
 import com.locktime.security.core.TimePasswordEngine;
 import com.locktime.security.receiver.LockDeviceAdminReceiver;
+import com.locktime.security.security.AppSecurityScanner;
+import com.locktime.security.security.IntruderCameraManager;
 import com.locktime.security.service.LockAccessibilityService;
 import com.locktime.security.service.LockMonitorService;
+import com.locktime.security.service.LockOverlayManager;
 
+import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 public class MainActivity extends Activity {
     private static final int REQ_POST_NOTIF = 201;
+    private static final int REQ_CAMERA = 202;
+
+    private static final int TAB_LOCK = 0;
+    private static final int TAB_SHIELD = 1;
+    private static final int TAB_APPS = 2;
 
     private SecurityPrefs prefs;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -55,6 +74,14 @@ public class MainActivity extends Activity {
     private boolean leavingForSettings = false;
     private boolean suppressSwitchEvent = false;
     private boolean pinRevealed = true;
+    private int currentTab = TAB_LOCK;
+
+    // Scanner & apps state
+    private AppSecurityScanner.ScanSummary cachedScan;
+    private boolean isScanning = false;
+    private String appSearchQuery = "";
+    private int appFilterMode = 0; // 0=All, 1=Risky, 2=Locked
+    private LinearLayout appsListContainer;
 
     // Live dashboard widgets
     private TextView liveClockView;
@@ -77,6 +104,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = new SecurityPrefs(this);
+        currentTab = getIntent().getIntExtra("open_tab", TAB_LOCK);
 
         if (prefs.isEnabled()) {
             LockMonitorService.ensureStarted(this);
@@ -95,6 +123,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent != null && intent.hasExtra("open_tab")) {
+            currentTab = intent.getIntExtra("open_tab", TAB_LOCK);
+            if (sessionAuthenticated) renderDashboard();
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         leavingForSettings = false;
@@ -103,6 +140,9 @@ public class MainActivity extends Activity {
             return;
         }
         if (sessionAuthenticated) {
+            if ((currentTab == TAB_SHIELD || currentTab == TAB_APPS) && cachedScan == null && !isScanning) {
+                runSecurityScanAsync();
+            }
             renderDashboard();
             handler.removeCallbacks(liveTicker);
             handler.post(liveTicker);
@@ -130,7 +170,11 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_POST_NOTIF && sessionAuthenticated) {
+        if (requestCode == REQ_CAMERA && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            prefs.setIntruderSelfie(true);
+        }
+        if (sessionAuthenticated) {
             renderDashboard();
         }
     }
@@ -151,44 +195,92 @@ public class MainActivity extends Activity {
     private void renderDashboard() {
         handler.removeCallbacks(liveTicker);
         rootContainer.removeAllViews();
+        liveClockView = null;
+        livePasswordView = null;
+        appsListContainer = null;
 
         String lang = prefs.getLang();
         LockTheme theme = LockTheme.get(prefs.getThemeIndex());
 
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackground(makeVerticalBg(theme));
+        rootContainer.addView(shell, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Top Header & Navigation Tabs
+        LinearLayout topArea = new LinearLayout(this);
+        topArea.setOrientation(LinearLayout.VERTICAL);
+        topArea.setPadding(dp(18), dp(38), dp(18), dp(10));
+        topArea.addView(buildHeaderRow(lang, theme));
+        topArea.addView(buildTabBar(lang, theme), cardMargins(dp(12)));
+        shell.addView(topArea, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackground(makeVerticalBg(theme));
-        rootContainer.addView(scroll, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        shell.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(18), dp(40), dp(18), dp(34));
+        content.setPadding(dp(18), dp(6), dp(18), dp(32));
         scroll.addView(content);
 
-        // 1. Header + Language Selector
-        content.addView(buildHeaderRow(lang, theme));
+        if (currentTab == TAB_LOCK) {
+            content.addView(buildHeroCard(lang, theme));
+            content.addView(buildFormulaCard(lang, theme), cardMargins(dp(14)));
+            content.addView(buildMasterPinCard(lang, theme), cardMargins(dp(14)));
+            content.addView(buildPermissionsCard(lang, theme), cardMargins(dp(14)));
+            content.addView(buildThemeAndOptionsCard(lang, theme), cardMargins(dp(14)));
+            updateLiveHero();
+            handler.post(liveTicker);
+        } else if (currentTab == TAB_SHIELD) {
+            content.addView(buildAntivirusCard(lang, theme));
+            content.addView(buildDeviceControlCard(lang, theme), cardMargins(dp(14)));
+            content.addView(buildIntruderGalleryCard(lang, theme), cardMargins(dp(14)));
+            content.addView(buildSecurityLogsCard(lang, theme), cardMargins(dp(14)));
+        } else {
+            content.addView(buildAppsManagerCard(lang, theme));
+        }
+    }
 
-        // 2. Hero Live Clock & Real-Time Password Card
-        content.addView(buildHeroCard(lang, theme), cardMargins(dp(14)));
+    private View buildTabBar(String lang, LockTheme theme) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        bar.setBackground(makeCardDrawable(Color.parseColor("#111A2E"), Color.parseColor("#263554"), dp(16)));
 
-        // 3. Password Formula & Offset Card
-        content.addView(buildFormulaCard(lang, theme), cardMargins(dp(14)));
-
-        // 4. Backup Master PIN Card
-        content.addView(buildMasterPinCard(lang, theme), cardMargins(dp(14)));
-
-        // 5. System Permissions Checklist Card
-        content.addView(buildPermissionsCard(lang, theme), cardMargins(dp(14)));
-
-        // 6. Theme & Options Card
-        content.addView(buildThemeAndOptionsCard(lang, theme), cardMargins(dp(14)));
-
-        // 7. Security Activity Log Card
-        content.addView(buildSecurityLogsCard(lang, theme), cardMargins(dp(14)));
-
-        updateLiveHero();
-        handler.post(liveTicker);
+        String[] titles = {
+                "🔒 " + LangManager.get(lang, "tab_lock"),
+                "🛡️ " + LangManager.get(lang, "tab_shield"),
+                "📱 " + LangManager.get(lang, "tab_apps")
+        };
+        for (int i = 0; i < 3; i++) {
+            final int tabIdx = i;
+            boolean sel = (currentTab == tabIdx);
+            TextView tv = new TextView(this);
+            tv.setText(titles[i]);
+            tv.setGravity(Gravity.CENTER);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tv.setPadding(dp(6), dp(9), dp(6), dp(9));
+            tv.setTextColor(sel ? Color.parseColor("#090D16") : Color.parseColor("#CBD5E1"));
+            if (sel) {
+                tv.setBackground(makeCardDrawable(theme.accent, theme.accent, dp(12)));
+            }
+            tv.setOnClickListener(v -> {
+                if (currentTab != tabIdx) {
+                    currentTab = tabIdx;
+                    if ((currentTab == TAB_SHIELD || currentTab == TAB_APPS) && cachedScan == null && !isScanning) {
+                        runSecurityScanAsync();
+                    }
+                    renderDashboard();
+                }
+            });
+            bar.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        return bar;
     }
 
     private View buildHeaderRow(String lang, LockTheme theme) {
@@ -201,19 +293,18 @@ public class MainActivity extends Activity {
         row.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView title = new TextView(this);
-        title.setText(LangManager.get(lang, "app_title"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        title.setText(LangManager.get(lang, "app_title") + "  v1.2");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         title.setTextColor(Color.WHITE);
         titleCol.addView(title);
 
         TextView sub = new TextView(this);
         sub.setText(LangManager.get(lang, "subtitle_realtime"));
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         sub.setTextColor(Color.parseColor("#94A3B8"));
         titleCol.addView(sub);
 
-        // Language chips: UZ / RU / EN
         LinearLayout langBox = new LinearLayout(this);
         langBox.setOrientation(LinearLayout.HORIZONTAL);
         langBox.setPadding(dp(3), dp(3), dp(3), dp(3));
@@ -249,7 +340,6 @@ public class MainActivity extends Activity {
     private View buildHeroCard(String lang, LockTheme theme) {
         LinearLayout card = createGlassCard();
 
-        // Status pill + Enable Switch row
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -278,7 +368,6 @@ public class MainActivity extends Activity {
         liveClockView.setTextColor(Color.parseColor("#E2E8F0"));
         topRow.addView(liveClockView);
 
-        // Live Password Display Box
         LinearLayout passBox = new LinearLayout(this);
         passBox.setOrientation(LinearLayout.VERTICAL);
         passBox.setPadding(dp(16), dp(14), dp(16), dp(14));
@@ -311,7 +400,7 @@ public class MainActivity extends Activity {
         passHeader.addView(eyeBtn);
 
         livePasswordView = new TextView(this);
-        livePasswordView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 38);
+        livePasswordView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 36);
         livePasswordView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         livePasswordView.setLetterSpacing(0.18f);
         livePasswordView.setTextColor(theme.accent);
@@ -332,14 +421,12 @@ public class MainActivity extends Activity {
 
         countdownProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         countdownProgress.setMax(60);
-        android.graphics.drawable.GradientDrawable track = makeCardDrawable(
-                Color.parseColor("#22FFFFFF"), Color.TRANSPARENT, dp(4));
-        android.graphics.drawable.GradientDrawable fill = makeCardDrawable(
-                theme.accent, Color.TRANSPARENT, dp(4));
+        GradientDrawable track = makeCardDrawable(Color.parseColor("#22FFFFFF"), Color.TRANSPARENT, dp(4));
+        GradientDrawable fill = makeCardDrawable(theme.accent, Color.TRANSPARENT, dp(4));
         android.graphics.drawable.ClipDrawable clip = new android.graphics.drawable.ClipDrawable(
                 fill, Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL);
         android.graphics.drawable.LayerDrawable layers = new android.graphics.drawable.LayerDrawable(
-                new android.graphics.drawable.Drawable[]{track, clip});
+                new Drawable[]{track, clip});
         layers.setId(0, android.R.id.background);
         layers.setId(1, android.R.id.progress);
         countdownProgress.setProgressDrawable(layers);
@@ -348,7 +435,6 @@ public class MainActivity extends Activity {
         progLp.topMargin = dp(10);
         passBox.addView(countdownProgress, progLp);
 
-        // Master Enable Switch Row
         LinearLayout switchRow = new LinearLayout(this);
         switchRow.setOrientation(LinearLayout.HORIZONTAL);
         switchRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -383,7 +469,6 @@ public class MainActivity extends Activity {
         });
         switchRow.addView(masterEnableSwitch);
 
-        // Action buttons: Test Lock | Lock Now
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
@@ -467,7 +552,7 @@ public class MainActivity extends Activity {
             prefs.setEnabled(false);
             prefs.setLocked(false);
             LockMonitorService.cancelWatchdog(this);
-            com.locktime.security.service.LockOverlayManager.hide();
+            LockOverlayManager.hide();
             stopService(new Intent(this, LockMonitorService.class));
         }
         renderDashboard();
@@ -484,7 +569,9 @@ public class MainActivity extends Activity {
                 TimePasswordEngine.MODE_MMHH_REV,
                 TimePasswordEngine.MODE_PIN_PLUS_TIME,
                 TimePasswordEngine.MODE_TIME_PLUS_PIN,
-                TimePasswordEngine.MODE_HOUR_PIN_MIN
+                TimePasswordEngine.MODE_HOUR_PIN_MIN,
+                TimePasswordEngine.MODE_SHIFT_24,
+                TimePasswordEngine.MODE_DATE_TIME
         };
         String[] keys = {
                 "formula_hhmm24",
@@ -492,7 +579,9 @@ public class MainActivity extends Activity {
                 "formula_mmhh",
                 "formula_pin_time",
                 "formula_time_pin",
-                "formula_hour_pin_min"
+                "formula_hour_pin_min",
+                "formula_shift_24",
+                "formula_date_time"
         };
 
         for (int i = 0; i < modes.length; i++) {
@@ -500,10 +589,10 @@ public class MainActivity extends Activity {
             boolean selected = (mode == currentMode);
             TextView item = new TextView(this);
             item.setText((selected ? "●  " : "○  ") + LangManager.get(lang, keys[i]));
-            item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             item.setTypeface(Typeface.create("sans-serif-medium", selected ? Typeface.BOLD : Typeface.NORMAL));
             item.setTextColor(selected ? Color.WHITE : Color.parseColor("#CBD5E1"));
-            item.setPadding(dp(14), dp(11), dp(14), dp(11));
+            item.setPadding(dp(14), dp(10), dp(14), dp(10));
             item.setBackground(makeCardDrawable(
                     selected ? Color.parseColor("#2638BDF8") : Color.parseColor("#0DFFFFFF"),
                     selected ? theme.accent : Color.parseColor("#1FFFFFFF"),
@@ -518,7 +607,7 @@ public class MainActivity extends Activity {
             card.addView(item, lp);
         }
 
-        // Time Offset Stepper (-59 .. +59 min)
+        // Offset Stepper
         LinearLayout offsetRow = new LinearLayout(this);
         offsetRow.setOrientation(LinearLayout.HORIZONTAL);
         offsetRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -551,7 +640,38 @@ public class MainActivity extends Activity {
         });
         offsetRow.addView(plusBtn, pLp);
 
-        // Secret Extra PIN editor (used in PIN+Time, Time+PIN, Hour+PIN+Min)
+        // Digit Shift Stepper (+1..+9)
+        LinearLayout shiftRow = new LinearLayout(this);
+        shiftRow.setOrientation(LinearLayout.HORIZONTAL);
+        shiftRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        shLp.topMargin = dp(10);
+        card.addView(shiftRow, shLp);
+
+        TextView shiftLabel = new TextView(this);
+        shiftLabel.setText(LangManager.format(lang, "shift_label", prefs.getPinShift()));
+        shiftLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        shiftLabel.setTextColor(Color.parseColor("#E2E8F0"));
+        shiftRow.addView(shiftLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView sMinus = makeSmallStepBtn("−");
+        sMinus.setOnClickListener(v -> {
+            prefs.setPinShift(prefs.getPinShift() - 1);
+            renderDashboard();
+        });
+        shiftRow.addView(sMinus, new LinearLayout.LayoutParams(dp(38), dp(34)));
+
+        TextView sPlus = makeSmallStepBtn("+");
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(38), dp(34));
+        spLp.leftMargin = dp(8);
+        sPlus.setOnClickListener(v -> {
+            prefs.setPinShift(prefs.getPinShift() + 1);
+            renderDashboard();
+        });
+        shiftRow.addView(sPlus, spLp);
+
+        // Secret Extra PIN
         TextView pinLabel = new TextView(this);
         pinLabel.setText(LangManager.get(lang, "secret_pin_label"));
         pinLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -628,13 +748,11 @@ public class MainActivity extends Activity {
         LinearLayout card = createGlassCard();
         card.addView(makeSectionTitle(LangManager.get(lang, "sec_permissions")));
 
-        // 1. Overlay
         addPermRow(card, LangManager.get(lang, "perm_overlay"),
                 Settings.canDrawOverlays(this),
                 LangManager.get(lang, Settings.canDrawOverlays(this) ? "granted" : "missing"),
                 v -> openOverlayPermission());
 
-        // 2. Notifications
         boolean notifGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
                 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
         addPermRow(card, LangManager.get(lang, "perm_notif"),
@@ -642,34 +760,35 @@ public class MainActivity extends Activity {
                 LangManager.get(lang, notifGranted ? "granted" : "missing"),
                 v -> requestPostNotificationsIfNeeded());
 
-        // 3. Battery optimization
+        boolean camGranted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        addPermRow(card, LangManager.get(lang, "perm_camera"),
+                camGranted,
+                LangManager.get(lang, camGranted ? "granted" : "missing"),
+                v -> requestCameraPermission());
+
         boolean batteryIgnored = isBatteryOptimizationIgnored();
         addPermRow(card, LangManager.get(lang, "perm_battery"),
                 batteryIgnored,
                 LangManager.get(lang, batteryIgnored ? "granted" : "missing"),
                 v -> requestIgnoreBatteryOptimization());
 
-        // 4. Device Admin
         boolean adminActive = isDeviceAdminActive();
         addPermRow(card, LangManager.get(lang, "perm_admin"),
                 adminActive,
                 LangManager.get(lang, adminActive ? "granted" : "missing"),
                 v -> requestDeviceAdmin());
 
-        // 5. Accessibility Enhanced Shield
         boolean accessActive = isAccessibilityEnabled();
         addPermRow(card, LangManager.get(lang, "perm_access"),
                 accessActive,
                 LangManager.get(lang, accessActive ? "granted" : "missing"),
                 v -> launchExternalSettings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
 
-        // 6. OEM Auto-start / Background protection (TECNO HiOS etc.)
         addPermRow(card, LangManager.get(lang, "perm_autostart"),
                 false,
                 LangManager.get(lang, "open_settings"),
                 v -> openAutoStartOrAppInfo());
 
-        // 7. System lock screen shortcut
         addPermRow(card, LangManager.get(lang, "perm_system_lock"),
                 false,
                 LangManager.get(lang, "open_settings"),
@@ -684,44 +803,10 @@ public class MainActivity extends Activity {
         return card;
     }
 
-    private void addPermRow(LinearLayout parent, String label, boolean granted,
-                            String badgeText, View.OnClickListener onClick) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(12), dp(10), dp(12), dp(10));
-        row.setBackground(makeCardDrawable(Color.parseColor("#0DFFFFFF"), Color.parseColor("#1DFFFFFF"), dp(12)));
-        row.setOnClickListener(onClick);
-
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tv.setTextColor(Color.parseColor("#E2E8F0"));
-        row.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView badge = new TextView(this);
-        badge.setText(badgeText);
-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        badge.setPadding(dp(10), dp(4), dp(10), dp(4));
-        badge.setTextColor(granted ? Color.parseColor("#34D399") : Color.parseColor("#38BDF8"));
-        badge.setBackground(makeCardDrawable(
-                granted ? Color.parseColor("#2210B981") : Color.parseColor("#2238BDF8"),
-                granted ? Color.parseColor("#4434D399") : Color.parseColor("#4438BDF8"),
-                dp(10)));
-        row.addView(badge);
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(8);
-        parent.addView(row, lp);
-    }
-
     private View buildThemeAndOptionsCard(String lang, LockTheme currentTheme) {
         LinearLayout card = createGlassCard();
         card.addView(makeSectionTitle(LangManager.get(lang, "sec_theme")));
 
-        // Swatches
         LinearLayout swatchRow = new LinearLayout(this);
         swatchRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
@@ -750,6 +835,29 @@ public class MainActivity extends Activity {
             swatchRow.addView(circle, cLp);
         }
 
+        addOptionSwitch(card, LangManager.get(lang, "opt_scramble"), prefs.isScrambleKeypad(),
+                checked -> prefs.setScrambleKeypad(checked));
+        addOptionSwitch(card, LangManager.get(lang, "opt_stealth"), prefs.isStealthClock(),
+                checked -> prefs.setStealthClock(checked));
+        addOptionSwitch(card, LangManager.get(lang, "opt_intruder"), prefs.isIntruderSelfie(),
+                checked -> {
+                    if (checked && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                        requestCameraPermission();
+                    } else {
+                        prefs.setIntruderSelfie(checked);
+                    }
+                });
+        addOptionSwitch(card, LangManager.get(lang, "opt_anti_uninstall"), prefs.isAntiUninstall(),
+                checked -> {
+                    if (checked && !isAccessibilityEnabled()) {
+                        Toast.makeText(this, LangManager.get(lang, "need_access_msg"), Toast.LENGTH_LONG).show();
+                    }
+                    prefs.setAntiUninstall(checked);
+                });
+        addOptionSwitch(card, LangManager.get(lang, "opt_biometric"), prefs.isBiometricEnabled(),
+                checked -> prefs.setBiometricEnabled(checked));
+        addOptionSwitch(card, LangManager.get(lang, "opt_sensor_mon"), prefs.isSensorMonitorEnabled(),
+                checked -> prefs.setSensorMonitorEnabled(checked));
         addOptionSwitch(card, LangManager.get(lang, "opt_seconds"), prefs.isShowSeconds(),
                 checked -> prefs.setShowSeconds(checked));
         addOptionSwitch(card, LangManager.get(lang, "opt_vibrate"), prefs.isVibrateOnKey(),
@@ -762,29 +870,451 @@ public class MainActivity extends Activity {
         return card;
     }
 
-    private interface BoolCallback {
-        void onChanged(boolean checked);
+    // ==================== TAB 1: ANTIVIRUS & SECURITY CENTER ====================
+
+    private View buildAntivirusCard(String lang, LockTheme theme) {
+        LinearLayout card = createGlassCard();
+        card.addView(makeSectionTitle("🛡️ " + LangManager.get(lang, "sec_av_title")));
+
+        TextView scanBtn = makeActionButton(
+                isScanning ? LangManager.get(lang, "av_scanning") : LangManager.get(lang, "av_scan_btn"),
+                theme.accent, Color.parseColor("#090D16"), theme.accent);
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        sbLp.topMargin = dp(12);
+        scanBtn.setOnClickListener(v -> {
+            if (!isScanning) runSecurityScanAsync();
+        });
+        card.addView(scanBtn, sbLp);
+
+        if (cachedScan != null) {
+            TextView summaryTv = new TextView(this);
+            summaryTv.setText(LangManager.format(lang, "av_summary",
+                    cachedScan.totalScanned, cachedScan.highRiskCount, cachedScan.suspiciousCount));
+            summaryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            summaryTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            summaryTv.setTextColor(cachedScan.highRiskCount > 0
+                    ? Color.parseColor("#FCA5A5")
+                    : (cachedScan.suspiciousCount > 0 ? Color.parseColor("#FBBF24") : Color.parseColor("#6EE7B7")));
+            LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            sLp.topMargin = dp(12);
+            card.addView(summaryTv, sLp);
+
+            int shown = 0;
+            for (AppSecurityScanner.AppAuditItem item : cachedScan.items) {
+                if (item.riskLevel == AppSecurityScanner.RISK_SAFE) continue;
+                card.addView(buildAppAuditRow(item, lang, theme, true), cardMargins(dp(10)));
+                shown++;
+                if (shown >= 8) break;
+            }
+            if (shown == 0) {
+                TextView cleanTv = new TextView(this);
+                cleanTv.setText("✓ " + LangManager.get(lang, "av_clean"));
+                cleanTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                cleanTv.setTextColor(Color.parseColor("#6EE7B7"));
+                card.addView(cleanTv, cardMargins(dp(8)));
+            }
+        }
+        return card;
     }
 
-    private void addOptionSwitch(LinearLayout parent, String label, boolean initial, BoolCallback cb) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
-        parent.addView(row, lp);
+    private View buildDeviceControlCard(String lang, LockTheme theme) {
+        LinearLayout card = createGlassCard();
+        card.addView(makeSectionTitle(LangManager.get(lang, "sec_device_ctrl")));
 
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tv.setTextColor(Color.parseColor("#E2E8F0"));
-        row.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        int adminCount = 0;
+        int accessCount = 0;
+        if (cachedScan != null) {
+            for (AppSecurityScanner.AppAuditItem it : cachedScan.items) {
+                if (it.isAdminActive) adminCount++;
+                if (it.isAccessibilityActive) accessCount++;
+            }
+        }
 
-        Switch sw = new Switch(this);
-        sw.setChecked(initial);
-        sw.setOnCheckedChangeListener((buttonView, isChecked) -> cb.onChanged(isChecked));
-        row.addView(sw);
+        addPermRow(card, "Device Admin (" + adminCount + ")", adminCount == 0,
+                LangManager.get(lang, "open_settings"),
+                v -> launchExternalSettings(new Intent(Settings.ACTION_SECURITY_SETTINGS)));
+        addPermRow(card, "Accessibility (" + accessCount + ")", accessCount == 0,
+                LangManager.get(lang, "open_settings"),
+                v -> launchExternalSettings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        addPermRow(card, LangManager.get(lang, "opt_sensor_mon"), prefs.isSensorMonitorEnabled(),
+                LangManager.get(lang, prefs.isSensorMonitorEnabled() ? "granted" : "missing"),
+                v -> {
+                    prefs.setSensorMonitorEnabled(!prefs.isSensorMonitorEnabled());
+                    renderDashboard();
+                });
+
+        return card;
+    }
+
+    private View buildIntruderGalleryCard(String lang, LockTheme theme) {
+        LinearLayout card = createGlassCard();
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(hdr);
+
+        hdr.addView(makeSectionTitle(LangManager.get(lang, "sec_intruders")),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        List<File> photos = IntruderCameraManager.listIntruderPhotos(this);
+        if (!photos.isEmpty()) {
+            TextView clear = new TextView(this);
+            clear.setText(LangManager.get(lang, "clear_logs"));
+            clear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            clear.setTextColor(theme.accent);
+            clear.setOnClickListener(v -> {
+                IntruderCameraManager.clearAllPhotos(this);
+                renderDashboard();
+            });
+            hdr.addView(clear);
+        }
+
+        if (photos.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText(LangManager.get(lang, "intruders_empty"));
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            empty.setTextColor(Color.parseColor("#64748B"));
+            card.addView(empty, cardMargins(dp(8)));
+        } else {
+            SimpleDateFormat fmt = new SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault());
+            int count = Math.min(photos.size(), 5);
+            for (int i = 0; i < count; i++) {
+                final File f = photos.get(i);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                row.setBackground(makeCardDrawable(Color.parseColor("#0DFFFFFF"), Color.parseColor("#24FFFFFF"), dp(12)));
+
+                ImageView thumb = new ImageView(this);
+                thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                Bitmap bmp = decodeSampledBitmap(f.getAbsolutePath(), 160, 160);
+                if (bmp != null) thumb.setImageBitmap(bmp);
+                row.addView(thumb, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+                TextView timeTv = new TextView(this);
+                timeTv.setText("📸 " + fmt.format(new Date(f.lastModified())));
+                timeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                timeTv.setTextColor(Color.parseColor("#F1F5F9"));
+                LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                tLp.leftMargin = dp(12);
+                row.addView(timeTv, tLp);
+
+                TextView viewBtn = makeActionButton(LangManager.get(lang, "view_btn"),
+                        Color.parseColor("#1E293B"), theme.accent, theme.accent);
+                viewBtn.setOnClickListener(v -> showPhotoDialog(f));
+                row.addView(viewBtn, new LinearLayout.LayoutParams(dp(74), dp(34)));
+
+                card.addView(row, cardMargins(dp(8)));
+            }
+        }
+        return card;
+    }
+
+    private void showPhotoDialog(File f) {
+        ImageView iv = new ImageView(this);
+        iv.setAdjustViewBounds(true);
+        Bitmap bmp = decodeSampledBitmap(f.getAbsolutePath(), 800, 800);
+        if (bmp != null) iv.setImageBitmap(bmp);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Intruder Selfie")
+                .setView(iv)
+                .setPositiveButton("OK", null)
+                .show();
+    }
+
+    // ==================== TAB 2: DEVICE APPS & APP LOCK ====================
+
+    private View buildAppsManagerCard(String lang, LockTheme theme) {
+        LinearLayout card = createGlassCard();
+        card.addView(makeSectionTitle("📱 " + LangManager.get(lang, "apps_title")));
+
+        EditText search = new EditText(this);
+        search.setText(appSearchQuery);
+        search.setHint(LangManager.get(lang, "apps_search_hint"));
+        search.setHintTextColor(Color.parseColor("#64748B"));
+        search.setTextColor(Color.WHITE);
+        search.setSingleLine(true);
+        search.setPadding(dp(12), dp(10), dp(12), dp(10));
+        search.setBackground(makeCardDrawable(Color.parseColor("#0E172A"), Color.parseColor("#334155"), dp(12)));
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                appSearchQuery = s == null ? "" : s.toString().trim().toLowerCase(Locale.US);
+                populateAppsList(lang, theme);
+            }
+        });
+        card.addView(search, cardMargins(dp(10)));
+
+        // Filter pills
+        LinearLayout filters = new LinearLayout(this);
+        filters.setOrientation(LinearLayout.HORIZONTAL);
+        String[] fLabels = {
+                LangManager.get(lang, "filter_all"),
+                LangManager.get(lang, "filter_risky"),
+                LangManager.get(lang, "filter_locked")
+        };
+        for (int i = 0; i < 3; i++) {
+            final int mode = i;
+            boolean sel = (appFilterMode == mode);
+            TextView pill = new TextView(this);
+            pill.setText(fLabels[i]);
+            pill.setGravity(Gravity.CENTER);
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            pill.setPadding(dp(8), dp(7), dp(8), dp(7));
+            pill.setTextColor(sel ? Color.parseColor("#090D16") : Color.parseColor("#CBD5E1"));
+            pill.setBackground(makeCardDrawable(
+                    sel ? theme.accent : Color.parseColor("#18FFFFFF"),
+                    sel ? theme.accent : Color.parseColor("#2AFFFFFF"), dp(12)));
+            pill.setOnClickListener(v -> {
+                appFilterMode = mode;
+                renderDashboard();
+            });
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            if (i < 2) pLp.rightMargin = dp(8);
+            filters.addView(pill, pLp);
+        }
+        card.addView(filters, cardMargins(dp(10)));
+
+        appsListContainer = new LinearLayout(this);
+        appsListContainer.setOrientation(LinearLayout.VERTICAL);
+        card.addView(appsListContainer, cardMargins(dp(6)));
+
+        populateAppsList(lang, theme);
+        return card;
+    }
+
+    private void populateAppsList(String lang, LockTheme theme) {
+        if (appsListContainer == null) return;
+        appsListContainer.removeAllViews();
+
+        if (cachedScan == null) {
+            TextView loading = new TextView(this);
+            loading.setText(LangManager.get(lang, "av_scanning"));
+            loading.setTextColor(Color.parseColor("#94A3B8"));
+            appsListContainer.addView(loading, cardMargins(dp(12)));
+            return;
+        }
+
+        Set<String> lockedApps = prefs.getLockedApps();
+        int added = 0;
+        for (AppSecurityScanner.AppAuditItem item : cachedScan.items) {
+            if (!appSearchQuery.isEmpty()) {
+                boolean matchName = item.appName.toLowerCase(Locale.US).contains(appSearchQuery);
+                boolean matchPkg = item.packageName.toLowerCase(Locale.US).contains(appSearchQuery);
+                if (!matchName && !matchPkg) continue;
+            }
+            if (appFilterMode == 1 && item.riskLevel == AppSecurityScanner.RISK_SAFE) continue;
+            if (appFilterMode == 2 && !lockedApps.contains(item.packageName)) continue;
+
+            appsListContainer.addView(buildAppAuditRow(item, lang, theme, false), cardMargins(dp(10)));
+            added++;
+            if (added >= 60) break;
+        }
+    }
+
+    private View buildAppAuditRow(AppSecurityScanner.AppAuditItem item, String lang,
+                                  LockTheme theme, boolean compact) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(10), dp(12), dp(10));
+        box.setBackground(makeCardDrawable(Color.parseColor("#0DFFFFFF"), Color.parseColor("#24FFFFFF"), dp(14)));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        box.addView(top);
+
+        try {
+            Drawable icon = getPackageManager().getApplicationIcon(item.packageName);
+            ImageView iv = new ImageView(this);
+            iv.setImageDrawable(icon);
+            LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            iLp.rightMargin = dp(10);
+            top.addView(iv, iLp);
+        } catch (Exception ignored) {
+        }
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        top.addView(info, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView nameTv = new TextView(this);
+        nameTv.setText(item.appName);
+        nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        nameTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        nameTv.setTextColor(Color.WHITE);
+        info.addView(nameTv);
+
+        TextView pkgTv = new TextView(this);
+        pkgTv.setText(item.packageName);
+        pkgTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        pkgTv.setTextColor(Color.parseColor("#94A3B8"));
+        info.addView(pkgTv);
+
+        TextView riskBadge = new TextView(this);
+        boolean isDanger = item.riskLevel == AppSecurityScanner.RISK_DANGEROUS;
+        boolean isWarn = item.riskLevel == AppSecurityScanner.RISK_SUSPICIOUS;
+        riskBadge.setText(LangManager.get(lang,
+                isDanger ? "risk_danger" : (isWarn ? "risk_warn" : "risk_safe")) + " " + item.riskScore);
+        riskBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        riskBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        riskBadge.setPadding(dp(8), dp(4), dp(8), dp(4));
+        int fg = isDanger ? Color.parseColor("#FCA5A5")
+                : (isWarn ? Color.parseColor("#FBBF24") : Color.parseColor("#6EE7B7"));
+        int bg = isDanger ? Color.parseColor("#28EF4444")
+                : (isWarn ? Color.parseColor("#28F59E0B") : Color.parseColor("#2210B981"));
+        riskBadge.setTextColor(fg);
+        riskBadge.setBackground(makeCardDrawable(bg, fg, dp(10)));
+        top.addView(riskBadge);
+
+        if (!item.riskTags.isEmpty()) {
+            TextView tagsTv = new TextView(this);
+            tagsTv.setText("⚠ " + String.join(" • ", item.riskTags));
+            tagsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            tagsTv.setTextColor(Color.parseColor("#FDE68A"));
+            box.addView(tagsTv, cardMargins(dp(6)));
+        }
+
+        // Actions row: [App Lock] [Allow / Block] [Prep Uninstall]
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        box.addView(actions, cardMargins(dp(8)));
+
+        boolean isLocked = prefs.getLockedApps().contains(item.packageName);
+        boolean isBlocked = prefs.getBlockedSpyApps().contains(item.packageName);
+        boolean isTrusted = prefs.getTrustedApps().contains(item.packageName);
+
+        TextView lockBtn = makeMiniChip(
+                (isLocked ? "🔒 " : "🔓 ") + LangManager.get(lang, "app_lock_label"),
+                isLocked ? theme.accent : Color.parseColor("#CBD5E1"),
+                isLocked ? Color.parseColor("#2438BDF8") : Color.parseColor("#16FFFFFF"));
+        lockBtn.setOnClickListener(v -> {
+            if (!isLocked && !isAccessibilityEnabled()) {
+                Toast.makeText(this, LangManager.get(lang, "need_access_msg"), Toast.LENGTH_LONG).show();
+            }
+            prefs.setAppLocked(item.packageName, !isLocked);
+            renderDashboard();
+        });
+        actions.addView(lockBtn, new LinearLayout.LayoutParams(0, dp(32), 1f));
+
+        TextView trustBtn = makeMiniChip(
+                LangManager.get(lang, isTrusted ? "app_trusted_btn" : "app_allow_btn"),
+                isTrusted ? Color.parseColor("#6EE7B7") : Color.parseColor("#E2E8F0"),
+                isTrusted ? Color.parseColor("#2410B981") : Color.parseColor("#16FFFFFF"));
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+        trLp.leftMargin = dp(6);
+        trustBtn.setOnClickListener(v -> {
+            prefs.setSpyAppBlocked(item.packageName, false);
+            prefs.setAppTrusted(item.packageName, !isTrusted);
+            cachedScan = null;
+            runSecurityScanAsync();
+            renderDashboard();
+        });
+        actions.addView(trustBtn, trLp);
+
+        TextView blockBtn = makeMiniChip(
+                LangManager.get(lang, isBlocked ? "app_blocked_btn" : "app_block_btn"),
+                isBlocked ? Color.parseColor("#FCA5A5") : Color.parseColor("#FCA5A5"),
+                isBlocked ? Color.parseColor("#44EF4444") : Color.parseColor("#1AEF4444"));
+        LinearLayout.LayoutParams blLp = new LinearLayout.LayoutParams(0, dp(32), 0.9f);
+        blLp.leftMargin = dp(6);
+        blockBtn.setOnClickListener(v -> {
+            if (!isBlocked && !isAccessibilityEnabled()) {
+                Toast.makeText(this, LangManager.get(lang, "need_access_msg"), Toast.LENGTH_LONG).show();
+            }
+            prefs.setAppTrusted(item.packageName, false);
+            prefs.setSpyAppBlocked(item.packageName, !isBlocked);
+            renderDashboard();
+        });
+        actions.addView(blockBtn, blLp);
+
+        if (!compact && !item.isSystem) {
+            TextView prepBtn = makeActionButton(
+                    "🧹 " + LangManager.get(lang, "app_prep_uninstall"),
+                    Color.parseColor("#1E293B"), Color.parseColor("#E2E8F0"), Color.parseColor("#475569"));
+            prepBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            prepBtn.setOnClickListener(v -> showPrepareUninstallDialog(item));
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+            pLp.topMargin = dp(6);
+            box.addView(prepBtn, pLp);
+        }
+
+        return box;
+    }
+
+    private void showPrepareUninstallDialog(AppSecurityScanner.AppAuditItem item) {
+        String lang = prefs.getLang();
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(18), dp(12), dp(18), dp(8));
+
+        TextView desc = new TextView(this);
+        desc.setText(LangManager.get(lang, "prep_desc") + "\n\n• " + item.appName
+                + (item.isAdminActive ? " [Device Admin ACTIVE]" : "")
+                + (item.isAccessibilityActive ? " [Accessibility ACTIVE]" : ""));
+        desc.setTextColor(Color.parseColor("#CBD5E1"));
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        col.addView(desc);
+
+        TextView b1 = makeActionButton(LangManager.get(lang, "prep_open_admin"),
+                Color.parseColor("#1E293B"), Color.WHITE, Color.parseColor("#475569"));
+        b1.setOnClickListener(v -> launchExternalSettings(new Intent(Settings.ACTION_SECURITY_SETTINGS)));
+        col.addView(b1, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
+
+        TextView b2 = makeActionButton(LangManager.get(lang, "prep_open_access"),
+                Color.parseColor("#1E293B"), Color.WHITE, Color.parseColor("#475569"));
+        b2.setOnClickListener(v -> launchExternalSettings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+        lp2.topMargin = dp(8);
+        col.addView(b2, lp2);
+
+        TextView b3 = makeActionButton(LangManager.get(lang, "prep_open_perms"),
+                Color.parseColor("#1E293B"), Color.WHITE, Color.parseColor("#475569"));
+        b3.setOnClickListener(v -> launchExternalSettings(new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + item.packageName))));
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+        lp3.topMargin = dp(8);
+        col.addView(b3, lp3);
+
+        TextView b4 = makeActionButton(LangManager.get(lang, "prep_do_uninstall"),
+                Color.parseColor("#EF4444"), Color.WHITE, Color.parseColor("#F87171"));
+        b4.setOnClickListener(v -> {
+            prefs.setSpyAppBlocked(item.packageName, true);
+            Intent del = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + item.packageName));
+            launchExternalSettings(del);
+            cachedScan = null;
+        });
+        LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        lp4.topMargin = dp(10);
+        col.addView(b4, lp4);
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(LangManager.get(lang, "prep_title"))
+                .setView(col)
+                .setNegativeButton("✕", null)
+                .show();
+    }
+
+    private void runSecurityScanAsync() {
+        isScanning = true;
+        new Thread(() -> {
+            AppSecurityScanner.ScanSummary summary = AppSecurityScanner.scanAll(getApplicationContext(), false);
+            handler.post(() -> {
+                cachedScan = summary;
+                isScanning = false;
+                if (currentTab == TAB_SHIELD || currentTab == TAB_APPS) {
+                    renderDashboard();
+                }
+            });
+        }).start();
     }
 
     private View buildSecurityLogsCard(String lang, LockTheme theme) {
@@ -814,25 +1344,22 @@ public class MainActivity extends Activity {
             empty.setText(LangManager.get(lang, "logs_empty"));
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             empty.setTextColor(Color.parseColor("#64748B"));
-            LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            eLp.topMargin = dp(10);
-            card.addView(empty, eLp);
+            card.addView(empty, cardMargins(dp(10)));
         } else {
-            int max = Math.min(logs.size(), 10);
+            int max = Math.min(logs.size(), 15);
             for (int i = 0; i < max; i++) {
                 SecurityPrefs.LogEntry e = logs.get(i);
                 TextView row = new TextView(this);
-                boolean isWrong = "log_wrong_pin".equals(e.typeKey);
+                boolean isAlert = "log_wrong_pin".equals(e.typeKey)
+                        || "log_spy_blocked".equals(e.typeKey)
+                        || "log_anti_uninstall".equals(e.typeKey)
+                        || "log_intruder_photo".equals(e.typeKey);
                 String desc = LangManager.get(lang, e.typeKey);
                 if (!e.detail.isEmpty()) desc += " (" + e.detail + ")";
                 row.setText(e.timeFormatted + "  •  " + desc);
                 row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-                row.setTextColor(isWrong ? Color.parseColor("#FCA5A5") : Color.parseColor("#CBD5E1"));
-                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                rLp.topMargin = dp(6);
-                card.addView(row, rLp);
+                row.setTextColor(isAlert ? Color.parseColor("#FCA5A5") : Color.parseColor("#CBD5E1"));
+                card.addView(row, cardMargins(dp(6)));
             }
         }
         return card;
@@ -936,6 +1463,13 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void requestCameraPermission() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            leavingForSettings = true;
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+        }
+    }
+
     private boolean isBatteryOptimizationIgnored() {
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
@@ -1010,6 +1544,87 @@ public class MainActivity extends Activity {
         } else {
             startService(i);
         }
+    }
+
+    private void addPermRow(LinearLayout parent, String label, boolean granted,
+                            String badgeText, View.OnClickListener onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        row.setBackground(makeCardDrawable(Color.parseColor("#0DFFFFFF"), Color.parseColor("#1DFFFFFF"), dp(12)));
+        row.setOnClickListener(onClick);
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setTextColor(Color.parseColor("#E2E8F0"));
+        row.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView badge = new TextView(this);
+        badge.setText(badgeText);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        badge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        badge.setTextColor(granted ? Color.parseColor("#34D399") : Color.parseColor("#38BDF8"));
+        badge.setBackground(makeCardDrawable(
+                granted ? Color.parseColor("#2210B981") : Color.parseColor("#2238BDF8"),
+                granted ? Color.parseColor("#4434D399") : Color.parseColor("#4438BDF8"),
+                dp(10)));
+        row.addView(badge);
+
+        parent.addView(row, cardMargins(dp(8)));
+    }
+
+    private interface BoolCallback {
+        void onChanged(boolean checked);
+    }
+
+    private void addOptionSwitch(LinearLayout parent, String label, boolean initial, BoolCallback cb) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setTextColor(Color.parseColor("#E2E8F0"));
+        row.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch sw = new Switch(this);
+        sw.setChecked(initial);
+        sw.setOnCheckedChangeListener((buttonView, isChecked) -> cb.onChanged(isChecked));
+        row.addView(sw);
+
+        parent.addView(row, cardMargins(dp(10)));
+    }
+
+    private Bitmap decodeSampledBitmap(String path, int reqW, int reqH) {
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, opts);
+            int inSample = 1;
+            while ((opts.outHeight / inSample) > reqH && (opts.outWidth / inSample) > reqW) {
+                inSample *= 2;
+            }
+            opts.inJustDecodeBounds = false;
+            opts.inSampleSize = inSample;
+            return BitmapFactory.decodeFile(path, opts);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private TextView makeMiniChip(String text, int fg, int bg) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tv.setTextColor(fg);
+        tv.setBackground(makeCardDrawable(bg, Color.parseColor("#33FFFFFF"), dp(10)));
+        return tv;
     }
 
     private LinearLayout createGlassCard() {

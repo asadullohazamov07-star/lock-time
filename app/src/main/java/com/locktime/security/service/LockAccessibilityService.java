@@ -10,9 +10,14 @@ import com.locktime.security.core.SecurityPrefs;
 
 public class LockAccessibilityService extends AccessibilityService {
     private static final long ACTION_COOLDOWN_MS = 500L;
+    private static volatile String lastForegroundPackage = "";
 
     private SecurityPrefs prefs;
     private long lastShieldTimeMs = 0L;
+
+    public static String getLastForegroundPackage() {
+        return lastForegroundPackage;
+    }
 
     @Override
     protected void onServiceConnected() {
@@ -23,33 +28,99 @@ public class LockAccessibilityService extends AccessibilityService {
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || prefs == null) return;
-        if (!prefs.isEnabled() || !prefs.isLocked()) return;
         if (event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
 
         CharSequence pkgSeq = event.getPackageName();
         String pkg = pkgSeq != null ? pkgSeq.toString() : "";
-        if (pkg.isEmpty() || getPackageName().equals(pkg)) return;
+        if (pkg.isEmpty()) return;
 
-        // Allow incoming call screen when phone is actively ringing so calls can be answered
-        if (isRingingCallWindow(pkg)) {
+        if (!"com.android.systemui".equals(pkg)) {
+            lastForegroundPackage = pkg;
+        }
+
+        if (getPackageName().equals(pkg)) return;
+
+        // 1. Full Screen Lock Mode
+        if (prefs.isEnabled() && prefs.isLocked()) {
+            if (isRingingCallWindow(pkg)) {
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastShieldTimeMs < ACTION_COOLDOWN_MS) return;
+            lastShieldTimeMs = now;
+
+            if ("com.android.systemui".equals(pkg)) {
+                dismissShade();
+            }
+            LockOverlayManager.show(this, false);
             return;
         }
 
-        long now = SystemClock.elapsedRealtime();
-        if (now - lastShieldTimeMs < ACTION_COOLDOWN_MS) {
-            return;
-        }
-        lastShieldTimeMs = now;
-
-        if ("com.android.systemui".equals(pkg)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE);
-            } else {
+        // 2. Anti-Uninstall Guard when user tries to open Lock Time's uninstall / device admin page
+        if (prefs.isEnabled() && prefs.isAntiUninstall() && isSelfTamperAttempt(pkg, event)) {
+            if (!LockOverlayManager.isAppTempUnlocked("__ANTI_UNINSTALL__")) {
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastShieldTimeMs < ACTION_COOLDOWN_MS) return;
+                lastShieldTimeMs = now;
+                prefs.addLog("log_anti_uninstall", pkg);
                 performGlobalAction(GLOBAL_ACTION_BACK);
+                LockOverlayManager.showAppShield(this, "__ANTI_UNINSTALL__", false);
+                return;
             }
         }
-        // Bring overlay back without resetting user's typed digits
-        LockOverlayManager.show(this, false);
+
+        // 3. Blocked Spyware Apps Guard
+        if (prefs.getBlockedSpyApps().contains(pkg)) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastShieldTimeMs < ACTION_COOLDOWN_MS) return;
+            lastShieldTimeMs = now;
+            prefs.addLog("log_spy_blocked", pkg);
+            performGlobalAction(GLOBAL_ACTION_HOME);
+            LockOverlayManager.showAppShield(this, pkg, true);
+            return;
+        }
+
+        // 4. App Lock Guard (Selected Apps protected by Real-Time PIN)
+        if (prefs.isEnabled() && prefs.getLockedApps().contains(pkg)) {
+            if (!LockOverlayManager.isAppTempUnlocked(pkg)) {
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastShieldTimeMs < ACTION_COOLDOWN_MS) return;
+                lastShieldTimeMs = now;
+                LockOverlayManager.showAppShield(this, pkg, false);
+            }
+        }
+    }
+
+    private boolean isSelfTamperAttempt(String pkg, AccessibilityEvent event) {
+        boolean isSettingsOrInstaller = pkg.contains("packageinstaller")
+                || "com.android.settings".equals(pkg);
+        if (!isSettingsOrInstaller) return false;
+
+        String cls = event.getClassName() != null ? event.getClassName().toString() : "";
+        boolean isAdminOrUninstallScreen = cls.contains("DeviceAdmin")
+                || cls.contains("Uninstall")
+                || cls.contains("InstalledAppDetails");
+        if (!isAdminOrUninstallScreen) return false;
+
+        if (event.getText() != null) {
+            for (CharSequence t : event.getText()) {
+                if (t != null) {
+                    String s = t.toString();
+                    if (s.contains("Lock Time") || s.contains("com.locktime.security")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private void dismissShade() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE);
+        } else {
+            performGlobalAction(GLOBAL_ACTION_BACK);
+        }
     }
 
     private boolean isRingingCallWindow(String pkg) {

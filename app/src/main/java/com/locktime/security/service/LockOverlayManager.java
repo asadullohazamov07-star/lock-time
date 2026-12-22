@@ -19,35 +19,59 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
 import com.locktime.security.LockTimeApp;
+import com.locktime.security.core.LangManager;
+import com.locktime.security.core.SecurityPrefs;
 import com.locktime.security.ui.LockActivity;
 import com.locktime.security.ui.LockScreenView;
+
+import java.util.HashSet;
+import java.util.Set;
 
 public final class LockOverlayManager {
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final String FALLBACK_CHANNEL_ID = "lock_time_fullscreen_fallback";
     private static final int FALLBACK_NOTIF_ID = 2002;
 
+    private static final Set<String> TEMP_UNLOCKED_APPS = new HashSet<>();
     private static LockScreenView activeView;
     private static WindowManager windowManager;
 
     private LockOverlayManager() {
     }
 
-    /**
-     * Shows or brings the lock overlay to front WITHOUT wiping digits already typed.
-     */
     public static void show(final Context context, final boolean testMode) {
-        showInternal(context, testMode, false);
+        showInternal(context, testMode, false, false, null, null);
     }
 
-    /**
-     * Starts a fresh lock session and resets any partially entered PIN or fade animation.
-     */
     public static void lockAndShow(final Context context, final boolean testMode) {
-        showInternal(context, testMode, true);
+        showInternal(context, testMode, true, false, null, null);
     }
 
-    private static void showInternal(final Context context, final boolean testMode, final boolean resetInput) {
+    public static void showAppShield(final Context context, final String pkg, final boolean isSpyBlocked) {
+        final Context appCtx = context.getApplicationContext();
+        SecurityPrefs prefs = new SecurityPrefs(appCtx);
+        String lang = prefs.getLang();
+        String prompt = isSpyBlocked
+                ? LangManager.get(lang, "lock_spy_blocked")
+                : LangManager.get(lang, "lock_app_shield");
+        showInternal(appCtx, false, true, true, pkg, prompt);
+    }
+
+    public static boolean isAppTempUnlocked(String pkg) {
+        synchronized (TEMP_UNLOCKED_APPS) {
+            return TEMP_UNLOCKED_APPS.contains(pkg);
+        }
+    }
+
+    public static void clearTempUnlockedApps() {
+        synchronized (TEMP_UNLOCKED_APPS) {
+            TEMP_UNLOCKED_APPS.clear();
+        }
+    }
+
+    private static void showInternal(final Context context, final boolean testMode,
+                                     final boolean resetInput, final boolean appShieldMode,
+                                     final String shieldPkg, final String shieldPrompt) {
         final Context appCtx = context.getApplicationContext();
         MAIN_HANDLER.post(() -> {
             if (!Settings.canDrawOverlays(appCtx)) {
@@ -63,6 +87,7 @@ public final class LockOverlayManager {
             if (activeView != null && activeView.isAttachedToWindow()) {
                 applyImmersiveFlags(activeView);
                 if (resetInput) {
+                    activeView.setAppShieldMode(appShieldMode, shieldPrompt);
                     activeView.resetForNewLock();
                 } else {
                     activeView.bringToFront();
@@ -72,9 +97,19 @@ public final class LockOverlayManager {
                 return;
             }
 
-            activeView = new LockScreenView(appCtx, testMode, usedMasterPin -> hide());
+            activeView = new LockScreenView(appCtx, testMode, usedMasterPin -> {
+                if (appShieldMode && shieldPkg != null) {
+                    synchronized (TEMP_UNLOCKED_APPS) {
+                        TEMP_UNLOCKED_APPS.add(shieldPkg);
+                    }
+                }
+                hide();
+            });
+            if (appShieldMode) {
+                activeView.setAppShieldMode(true, shieldPrompt);
+            }
 
-            WindowManager.LayoutParams lp = createLayoutParams();
+            WindowManager.LayoutParams lp = createLayoutParams(testMode);
             try {
                 windowManager.addView(activeView, lp);
                 applyImmersiveFlags(activeView);
@@ -96,7 +131,6 @@ public final class LockOverlayManager {
         } catch (Exception ignored) {
         }
 
-        // High-priority FullScreenIntent fallback for Android 10+ background launch restrictions
         try {
             NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
@@ -151,7 +185,7 @@ public final class LockOverlayManager {
         return activeView != null && activeView.isAttachedToWindow();
     }
 
-    private static WindowManager.LayoutParams createLayoutParams() {
+    private static WindowManager.LayoutParams createLayoutParams(boolean testMode) {
         int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 : WindowManager.LayoutParams.TYPE_SYSTEM_ERROR;
@@ -162,6 +196,10 @@ public final class LockOverlayManager {
                 | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                 | WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+
+        if (!testMode) {
+            flags |= WindowManager.LayoutParams.FLAG_SECURE;
+        }
 
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,

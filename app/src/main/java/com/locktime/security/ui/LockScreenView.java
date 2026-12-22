@@ -4,6 +4,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ObjectAnimator;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -12,8 +13,11 @@ import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.VibrationEffect;
@@ -32,10 +36,13 @@ import android.widget.TextView;
 import com.locktime.security.core.LangManager;
 import com.locktime.security.core.SecurityPrefs;
 import com.locktime.security.core.TimePasswordEngine;
+import com.locktime.security.security.IntruderCameraManager;
 
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -50,6 +57,7 @@ public class LockScreenView extends FrameLayout {
     private final boolean testMode;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Vibrator vibrator;
+    private final SecureRandom random = new SecureRandom();
 
     private LockTheme theme;
     private AuroraBackdropView backdropView;
@@ -64,14 +72,17 @@ public class LockScreenView extends FrameLayout {
     private TextView modeToggleBtn;
     private View confirmMasterBtn;
     private TextView exitTestBtn;
+    private TextView biometricBtn;
 
     private final StringBuilder enteredPin = new StringBuilder();
     private final List<View> dotViews = new ArrayList<>();
-    private final List<TextView> keyButtons = new ArrayList<>();
+    private final List<TextView> digitButtons = new ArrayList<>();
 
     private boolean masterPinMode = false;
     private boolean unlocking = false;
     private boolean appGateMode = false;
+    private boolean appShieldMode = false;
+    private String shieldCustomPrompt = null;
     private int currentDotCapacity = 4;
     private GradientDrawable keyNormalDrawable;
     private GradientDrawable keyPressedDrawable;
@@ -103,7 +114,7 @@ public class LockScreenView extends FrameLayout {
         int screenH = getResources().getDisplayMetrics().heightPixels;
         float density = getResources().getDisplayMetrics().density;
         float heightDp = screenH / Math.max(1f, density);
-        int keyDp = heightDp < 680 ? 60 : (heightDp < 780 ? 68 : 74);
+        int keyDp = heightDp < 680 ? 58 : (heightDp < 780 ? 66 : 74);
         keySizePx = dp(keyDp);
 
         buildUi();
@@ -117,6 +128,15 @@ public class LockScreenView extends FrameLayout {
         }
         if (exitTestBtn != null) {
             exitTestBtn.setVisibility(gateMode ? GONE : (testMode ? VISIBLE : GONE));
+        }
+        resetInputState(false);
+    }
+
+    public void setAppShieldMode(boolean shieldMode, String customPrompt) {
+        this.appShieldMode = shieldMode;
+        this.shieldCustomPrompt = customPrompt;
+        if (badgeText != null) {
+            badgeText.setText(shieldMode ? "APP SHIELD" : "LOCK TIME");
         }
         resetInputState(false);
     }
@@ -136,24 +156,44 @@ public class LockScreenView extends FrameLayout {
         this.theme = LockTheme.get(prefs.getThemeIndex());
         keyNormalDrawable = makeCircleKeyDrawable(false);
         keyPressedDrawable = makeCircleKeyDrawable(true);
-        for (TextView btn : keyButtons) {
+        for (TextView btn : digitButtons) {
             btn.setBackground(keyNormalDrawable);
         }
+        applyKeypadOrder();
         backdropView.setTheme(theme);
         if (badgeText != null) {
-            badgeText.setText(appGateMode ? "APP LOCK" : (testMode ? "TEST LOCK" : "LOCK TIME"));
+            String label = appGateMode ? "APP LOCK"
+                    : (appShieldMode ? "APP SHIELD" : (testMode ? "TEST LOCK" : "LOCK TIME"));
+            badgeText.setText(label);
             badgeText.setTextColor(theme.accent);
         }
         if (secondsText != null) {
-            secondsText.setVisibility(prefs.isShowSeconds() ? VISIBLE : GONE);
+            boolean showSec = prefs.isShowSeconds() && !prefs.isStealthClock();
+            secondsText.setVisibility(showSec ? VISIBLE : GONE);
         }
         if (modeToggleBtn != null) {
             boolean showMasterOption = prefs.hasMasterPin();
             modeToggleBtn.setVisibility(showMasterOption ? VISIBLE : INVISIBLE);
         }
+        if (biometricBtn != null) {
+            biometricBtn.setVisibility(canShowBiometric() ? VISIBLE : GONE);
+        }
         masterPinMode = false;
         resetInputState(false);
         updateClockAndState();
+    }
+
+    private void applyKeypadOrder() {
+        if (digitButtons.size() != 10) return;
+        List<String> digits = new ArrayList<>(10);
+        for (int i = 1; i <= 9; i++) digits.add(String.valueOf(i));
+        digits.add("0");
+        if (prefs.isScrambleKeypad()) {
+            Collections.shuffle(digits, random);
+        }
+        for (int i = 0; i < 10; i++) {
+            digitButtons.get(i).setText(digits.get(i));
+        }
     }
 
     private void buildUi() {
@@ -165,16 +205,15 @@ public class LockScreenView extends FrameLayout {
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.setPadding(dp(24), dp(42), dp(24), dp(32));
+        root.setPadding(dp(24), dp(40), dp(24), dp(28));
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         // Top bar (Shield badge + battery)
         LinearLayout topBar = new LinearLayout(ctx);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        root.addView(topBar, topLp);
+        root.addView(topBar, new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         badgeText = new TextView(ctx);
         badgeText.setText(testMode ? "TEST LOCK" : "LOCK TIME");
@@ -197,11 +236,10 @@ public class LockScreenView extends FrameLayout {
         batteryText.setBackground(makePillDrawable(Color.parseColor("#18FFFFFF"), Color.parseColor("#28FFFFFF"), dp(16)));
         topBar.addView(batteryText);
 
-        // Flexible spacer above clock
         View spacerTop = new View(ctx);
-        root.addView(spacerTop, new LinearLayout.LayoutParams(1, 0, 0.7f));
+        root.addView(spacerTop, new LinearLayout.LayoutParams(1, 0, 0.65f));
 
-        // Clock Container (Glass card subtle)
+        // Clock Container
         LinearLayout clockRow = new LinearLayout(ctx);
         clockRow.setOrientation(LinearLayout.HORIZONTAL);
         clockRow.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
@@ -209,7 +247,7 @@ public class LockScreenView extends FrameLayout {
 
         clockText = new TextView(ctx);
         clockText.setText("00:00");
-        clockText.setTextSize(TypedValue.COMPLEX_UNIT_SP, keySizePx < dp(68) ? 56 : 68);
+        clockText.setTextSize(TypedValue.COMPLEX_UNIT_SP, keySizePx < dp(68) ? 54 : 66);
         clockText.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
         clockText.setTextColor(Color.WHITE);
         clockText.setLetterSpacing(-0.02f);
@@ -220,7 +258,7 @@ public class LockScreenView extends FrameLayout {
         secondsText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         secondsText.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         secondsText.setTextColor(Color.parseColor("#B3FFFFFF"));
-        secondsText.setPadding(dp(4), 0, 0, dp(13));
+        secondsText.setPadding(dp(4), 0, 0, dp(12));
         clockRow.addView(secondsText);
 
         dateText = new TextView(ctx);
@@ -234,7 +272,7 @@ public class LockScreenView extends FrameLayout {
         root.addView(dateText, dateLp);
 
         View spacerMid = new View(ctx);
-        root.addView(spacerMid, new LinearLayout.LayoutParams(1, 0, 0.65f));
+        root.addView(spacerMid, new LinearLayout.LayoutParams(1, 0, 0.6f));
 
         // PIN prompt + dots
         promptText = new TextView(ctx);
@@ -249,7 +287,7 @@ public class LockScreenView extends FrameLayout {
         dotsRow.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams dotsLp = new LinearLayout.LayoutParams(
                 LayoutParams.WRAP_CONTENT, dp(32));
-        dotsLp.topMargin = dp(12);
+        dotsLp.topMargin = dp(10);
         root.addView(dotsRow, dotsLp);
 
         statusErrorText = new TextView(ctx);
@@ -259,7 +297,7 @@ public class LockScreenView extends FrameLayout {
         statusErrorText.setMinHeight(dp(22));
         LinearLayout.LayoutParams errLp = new LinearLayout.LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        errLp.topMargin = dp(6);
+        errLp.topMargin = dp(4);
         root.addView(statusErrorText, errLp);
 
         // Keypad container
@@ -268,19 +306,19 @@ public class LockScreenView extends FrameLayout {
         keypad.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams kpLp = new LinearLayout.LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        kpLp.topMargin = dp(16);
+        kpLp.topMargin = dp(12);
         root.addView(keypad, kpLp);
+
+        keyNormalDrawable = makeCircleKeyDrawable(false);
+        keyPressedDrawable = makeCircleKeyDrawable(true);
+        int rowGap = keySizePx < dp(68) ? dp(10) : dp(14);
+        int colGap = keySizePx < dp(68) ? dp(18) : dp(22);
 
         String[][] rows = {
                 {"1", "2", "3"},
                 {"4", "5", "6"},
                 {"7", "8", "9"}
         };
-
-        keyNormalDrawable = makeCircleKeyDrawable(false);
-        keyPressedDrawable = makeCircleKeyDrawable(true);
-        int rowGap = keySizePx < dp(68) ? dp(10) : dp(14);
-        int colGap = keySizePx < dp(68) ? dp(18) : dp(22);
 
         for (String[] rowDigits : rows) {
             LinearLayout row = new LinearLayout(ctx);
@@ -299,13 +337,12 @@ public class LockScreenView extends FrameLayout {
             }
         }
 
-        // Bottom keypad row: [Master PIN] [0] [Delete / Confirm]
+        // Bottom keypad row: [Master PIN] [0] [Delete]
         LinearLayout bottomRow = new LinearLayout(ctx);
         bottomRow.setOrientation(LinearLayout.HORIZONTAL);
         bottomRow.setGravity(Gravity.CENTER);
         keypad.addView(bottomRow);
 
-        // Left action: toggle Master PIN
         modeToggleBtn = new TextView(ctx);
         modeToggleBtn.setGravity(Gravity.CENTER);
         modeToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
@@ -317,25 +354,42 @@ public class LockScreenView extends FrameLayout {
         leftLp.rightMargin = colGap;
         bottomRow.addView(modeToggleBtn, leftLp);
 
-        // Center: 0
         View zeroKey = createDigitKey("0");
         LinearLayout.LayoutParams zeroLp = new LinearLayout.LayoutParams(keySizePx, keySizePx);
         zeroLp.rightMargin = colGap;
         bottomRow.addView(zeroKey, zeroLp);
 
-        // Right: Delete
-        TextView delBtn = createActionKey("⌫", () -> onDeletePressed());
-        LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(keySizePx, keySizePx);
-        bottomRow.addView(delBtn, delLp);
+        TextView delBtn = createActionKey("⌫", this::onDeletePressed);
+        bottomRow.addView(delBtn, new LinearLayout.LayoutParams(keySizePx, keySizePx));
 
-        // Confirm pill for Master PIN mode (since Master PIN is 4-8 digits)
+        // Bottom action pills row (Confirm Master PIN / Biometric)
+        LinearLayout actionRow = new LinearLayout(ctx);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        arLp.topMargin = dp(14);
+        root.addView(actionRow, arLp);
+
         confirmMasterBtn = createConfirmButton();
-        LinearLayout.LayoutParams okLp = new LinearLayout.LayoutParams(dp(180), dp(44));
-        okLp.topMargin = dp(16);
-        root.addView(confirmMasterBtn, okLp);
+        actionRow.addView(confirmMasterBtn, new LinearLayout.LayoutParams(dp(150), dp(42)));
+
+        biometricBtn = new TextView(ctx);
+        biometricBtn.setText("👆  Biometric");
+        biometricBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        biometricBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        biometricBtn.setTextColor(Color.WHITE);
+        biometricBtn.setGravity(Gravity.CENTER);
+        biometricBtn.setPadding(dp(16), 0, dp(16), 0);
+        biometricBtn.setBackground(makePillDrawable(Color.parseColor("#24FFFFFF"), Color.parseColor("#44FFFFFF"), dp(21)));
+        biometricBtn.setVisibility(GONE);
+        biometricBtn.setOnClickListener(v -> launchBiometricPrompt());
+        LinearLayout.LayoutParams bioLp = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(42));
+        bioLp.leftMargin = dp(10);
+        actionRow.addView(biometricBtn, bioLp);
 
         View spacerBottom = new View(ctx);
-        root.addView(spacerBottom, new LinearLayout.LayoutParams(1, 0, 0.35f));
+        root.addView(spacerBottom, new LinearLayout.LayoutParams(1, 0, 0.3f));
 
         if (testMode) {
             exitTestBtn = new TextView(ctx);
@@ -354,15 +408,15 @@ public class LockScreenView extends FrameLayout {
         }
     }
 
-    private TextView createDigitKey(final String digit) {
+    private TextView createDigitKey(final String initialDigit) {
         TextView btn = new TextView(getContext());
-        btn.setText(digit);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        btn.setText(initialDigit);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 27);
         btn.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         btn.setTextColor(Color.WHITE);
         btn.setGravity(Gravity.CENTER);
         btn.setBackground(keyNormalDrawable);
-        keyButtons.add(btn);
+        digitButtons.add(btn);
 
         btn.setOnTouchListener((v, event) -> {
             if (event.getAction() == MotionEvent.ACTION_DOWN) {
@@ -376,7 +430,7 @@ public class LockScreenView extends FrameLayout {
             return false;
         });
 
-        btn.setOnClickListener(v -> onDigitPressed(digit));
+        btn.setOnClickListener(v -> onDigitPressed(((TextView) v).getText().toString()));
         return btn;
     }
 
@@ -410,10 +464,54 @@ public class LockScreenView extends FrameLayout {
         btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         btn.setTextColor(Color.parseColor("#0F172A"));
         btn.setGravity(Gravity.CENTER);
-        btn.setBackground(makePillDrawable(Color.WHITE, Color.WHITE, dp(22)));
+        btn.setBackground(makePillDrawable(Color.WHITE, Color.WHITE, dp(21)));
         btn.setVisibility(GONE);
         btn.setOnClickListener(v -> verifyMasterAttempt());
         return btn;
+    }
+
+    private boolean canShowBiometric() {
+        if (!prefs.isBiometricEnabled() || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                BiometricManager bm = getContext().getSystemService(BiometricManager.class);
+                if (bm == null) return false;
+                return bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                        == BiometricManager.BIOMETRIC_SUCCESS;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void launchBiometricPrompt() {
+        if (unlocking || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return;
+        if (prefs.getRemainingCooldownSeconds() > 0) {
+            shakeDots();
+            return;
+        }
+        String lang = prefs.getLang();
+        try {
+            BiometricPrompt prompt = new BiometricPrompt.Builder(getContext())
+                    .setTitle(LangManager.get(lang, "bio_prompt_title"))
+                    .setSubtitle(LangManager.get(lang, "bio_prompt_sub"))
+                    .setNegativeButton(LangManager.get(lang, "bio_cancel"),
+                            getContext().getMainExecutor(),
+                            (DialogInterface dialog, int which) -> { })
+                    .build();
+
+            prompt.authenticate(new CancellationSignal(), getContext().getMainExecutor(),
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                            triggerSuccessUnlock(false, true);
+                        }
+                    });
+        } catch (Exception ignored) {
+        }
     }
 
     private void toggleMasterMode() {
@@ -432,9 +530,15 @@ public class LockScreenView extends FrameLayout {
             confirmMasterBtn.setVisibility(VISIBLE);
             currentDotCapacity = 8;
         } else {
-            promptText.setText(appGateMode
-                    ? LangManager.get(lang, "lock_app_gate")
-                    : LangManager.get(lang, "lock_enter_pin"));
+            if (shieldCustomPrompt != null && !shieldCustomPrompt.isEmpty()) {
+                promptText.setText(shieldCustomPrompt);
+            } else {
+                promptText.setText(appGateMode
+                        ? LangManager.get(lang, "lock_app_gate")
+                        : (appShieldMode
+                            ? LangManager.get(lang, "lock_app_shield")
+                            : LangManager.get(lang, "lock_enter_pin")));
+            }
             modeToggleBtn.setText(LangManager.get(lang, "lock_master_btn"));
             confirmMasterBtn.setVisibility(GONE);
             currentDotCapacity = TimePasswordEngine.getExpectedTimePinLength(prefs);
@@ -456,7 +560,7 @@ public class LockScreenView extends FrameLayout {
             boolean filled = i < enteredPin.length();
             dot.setBackground(makeDotDrawable(filled, false));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(13), dp(13));
-            if (i < count - 1) lp.rightMargin = dp(14);
+            if (i < count - 1) lp.rightMargin = dp(12);
             dotsRow.addView(dot, lp);
             dotViews.add(dot);
         }
@@ -510,9 +614,8 @@ public class LockScreenView extends FrameLayout {
         Calendar now = Calendar.getInstance();
         updateClockAndState();
         if (TimePasswordEngine.matchesTimePassword(prefs, candidate, now)) {
-            triggerSuccessUnlock(false);
+            triggerSuccessUnlock(false, false);
         } else {
-            // Never log raw PIN digits in security logs
             triggerWrongAttempt("TIME:" + candidate.length() + "d");
         }
     }
@@ -530,18 +633,20 @@ public class LockScreenView extends FrameLayout {
             return;
         }
         if (prefs.verifyMasterPin(candidate)) {
-            triggerSuccessUnlock(true);
+            triggerSuccessUnlock(true, false);
         } else {
             triggerWrongAttempt("MASTER:" + candidate.length() + "d");
         }
     }
 
-    private void triggerSuccessUnlock(boolean usedMaster) {
+    private void triggerSuccessUnlock(boolean usedMaster, boolean usedBiometric) {
         unlocking = true;
         prefs.resetFailedAttempts();
-        if (!testMode) {
+        if (!testMode && !appShieldMode) {
             prefs.setLocked(false);
-            prefs.addLog(usedMaster ? "log_unlock_master" : "log_unlock_time", "");
+            String key = usedBiometric ? "log_unlock_bio"
+                    : (usedMaster ? "log_unlock_master" : "log_unlock_time");
+            prefs.addLog(key, "");
         }
 
         for (View dot : dotViews) {
@@ -551,7 +656,7 @@ public class LockScreenView extends FrameLayout {
         statusErrorText.setText("✓");
 
         animate().alpha(0f).scaleX(1.04f).scaleY(1.04f)
-                .setDuration(220)
+                .setDuration(200)
                 .setInterpolator(new DecelerateInterpolator())
                 .setListener(new AnimatorListenerAdapter() {
                     @Override
@@ -568,6 +673,9 @@ public class LockScreenView extends FrameLayout {
         int attempts = prefs.recordFailedAttempt();
         if (!testMode) {
             prefs.addLog("log_wrong_pin", detail + " (#" + attempts + ")");
+            if (prefs.isIntruderSelfie() && attempts >= 3 && attempts % 3 == 0) {
+                IntruderCameraManager.captureSilentSelfie(getContext());
+            }
         }
         shakeDots();
 
@@ -595,14 +703,20 @@ public class LockScreenView extends FrameLayout {
 
     public void updateClockAndState() {
         Calendar now = Calendar.getInstance();
-        boolean use12h = prefs.getFormulaMode() == TimePasswordEngine.MODE_HHMM_12;
-        int hour = use12h ? now.get(Calendar.HOUR) : now.get(Calendar.HOUR_OF_DAY);
-        if (use12h && hour == 0) hour = 12;
-        int min = now.get(Calendar.MINUTE);
-        int sec = now.get(Calendar.SECOND);
+        if (prefs.isStealthClock()) {
+            clockText.setText("••:••");
+            secondsText.setVisibility(GONE);
+        } else {
+            boolean use12h = prefs.getFormulaMode() == TimePasswordEngine.MODE_HHMM_12;
+            int hour = use12h ? now.get(Calendar.HOUR) : now.get(Calendar.HOUR_OF_DAY);
+            if (use12h && hour == 0) hour = 12;
+            int min = now.get(Calendar.MINUTE);
+            int sec = now.get(Calendar.SECOND);
 
-        clockText.setText(String.format(Locale.US, "%02d:%02d", hour, min));
-        secondsText.setText(String.format(Locale.US, ":%02d", sec));
+            clockText.setText(String.format(Locale.US, "%02d:%02d", hour, min));
+            secondsText.setText(String.format(Locale.US, ":%02d", sec));
+            secondsText.setVisibility(prefs.isShowSeconds() ? VISIBLE : GONE);
+        }
 
         String lang = prefs.getLang();
         Locale dateLocale = LangManager.LANG_RU.equals(lang)
@@ -615,7 +729,6 @@ public class LockScreenView extends FrameLayout {
         }
         dateText.setText(formattedDate);
 
-        // Battery info
         BatteryManager bm = (BatteryManager) getContext().getSystemService(Context.BATTERY_SERVICE);
         if (bm != null) {
             int pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
@@ -628,7 +741,6 @@ public class LockScreenView extends FrameLayout {
             }
         }
 
-        // Cooldown countdown refresh
         long cooldown = prefs.getRemainingCooldownSeconds();
         if (cooldown > 0) {
             statusErrorText.setTextColor(Color.parseColor("#FCA5A5"));
@@ -645,7 +757,7 @@ public class LockScreenView extends FrameLayout {
 
     private void setKeypadEnabled(boolean enabled) {
         float alpha = enabled ? 1f : 0.42f;
-        for (TextView btn : keyButtons) {
+        for (TextView btn : digitButtons) {
             btn.setAlpha(alpha);
         }
     }
@@ -672,13 +784,25 @@ public class LockScreenView extends FrameLayout {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (!testMode && !appGateMode) {
+        if (appShieldMode && event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && event.getAction() == KeyEvent.ACTION_UP) {
+            android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN);
+            home.addCategory(android.content.Intent.CATEGORY_HOME);
+            home.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                getContext().startActivity(home);
+            } catch (Exception ignored) {
+            }
+            com.locktime.security.service.LockOverlayManager.hide();
+            return true;
+        }
+        if (!testMode && !appGateMode && !appShieldMode) {
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_BACK
                     || code == KeyEvent.KEYCODE_MENU
                     || code == KeyEvent.KEYCODE_APP_SWITCH
                     || code == KeyEvent.KEYCODE_SEARCH) {
-                return true; // Consume navigation keys while locked
+                return true;
             }
         }
         return super.dispatchKeyEvent(event);
@@ -739,9 +863,6 @@ public class LockScreenView extends FrameLayout {
         return (int) (val * getResources().getDisplayMetrics().density + 0.5f);
     }
 
-    /**
-     * Procedural animated glassmorphism aurora backdrop.
-     */
     private static class AuroraBackdropView extends View {
         private LockTheme theme;
         private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);

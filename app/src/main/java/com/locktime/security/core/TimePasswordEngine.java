@@ -10,6 +10,8 @@ public final class TimePasswordEngine {
     public static final int MODE_PIN_PLUS_TIME = 3;
     public static final int MODE_TIME_PLUS_PIN = 4;
     public static final int MODE_HOUR_PIN_MIN = 5;
+    public static final int MODE_SHIFT_24 = 6;
+    public static final int MODE_DATE_TIME = 7;
 
     private TimePasswordEngine() {
     }
@@ -25,10 +27,12 @@ public final class TimePasswordEngine {
         int hour12 = cal.get(Calendar.HOUR);
         if (hour12 == 0) hour12 = 12;
         int minute = cal.get(Calendar.MINUTE);
+        int day = cal.get(Calendar.DAY_OF_MONTH);
 
         String hh24 = String.format(Locale.US, "%02d", hour24);
         String hh12 = String.format(Locale.US, "%02d", hour12);
         String mm = String.format(Locale.US, "%02d", minute);
+        String dd = String.format(Locale.US, "%02d", day);
         String extraPin = sanitizeDigits(prefs.getSecretPin());
         if (extraPin.isEmpty()) {
             extraPin = "77";
@@ -45,6 +49,10 @@ public final class TimePasswordEngine {
                 return hh24 + mm + extraPin;
             case MODE_HOUR_PIN_MIN:
                 return hh24 + extraPin + mm;
+            case MODE_SHIFT_24:
+                return shiftDigits(hh24 + mm, prefs.getPinShift());
+            case MODE_DATE_TIME:
+                return dd + hh24 + mm;
             case MODE_HHMM_24:
             default:
                 return hh24 + mm;
@@ -56,6 +64,9 @@ public final class TimePasswordEngine {
         if (mode == MODE_PIN_PLUS_TIME || mode == MODE_TIME_PLUS_PIN || mode == MODE_HOUR_PIN_MIN) {
             String extraPin = sanitizeDigits(prefs.getSecretPin());
             return 4 + (extraPin.isEmpty() ? 2 : extraPin.length());
+        }
+        if (mode == MODE_DATE_TIME) {
+            return 6;
         }
         return 4;
     }
@@ -70,6 +81,19 @@ public final class TimePasswordEngine {
         int sec = now.get(Calendar.SECOND);
         int rem = 60 - sec;
         return rem <= 0 ? 60 : rem;
+    }
+
+    public static String shiftDigits(String input, int shift) {
+        StringBuilder sb = new StringBuilder(input.length());
+        int s = ((shift % 10) + 10) % 10;
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (c >= '0' && c <= '9') {
+                int d = (c - '0' + s) % 10;
+                sb.append((char) ('0' + d));
+            }
+        }
+        return sb.toString();
     }
 
     public static String sanitizeDigits(String raw) {
