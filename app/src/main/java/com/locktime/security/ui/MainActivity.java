@@ -1062,10 +1062,11 @@ public class MainActivity extends Activity {
             boolean sel = (appFilterMode == mode);
             TextView pill = new TextView(this);
             pill.setText(fLabels[i]);
+            pill.setSingleLine(true);
             pill.setGravity(Gravity.CENTER);
             pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            pill.setPadding(dp(8), dp(7), dp(8), dp(7));
+            pill.setPadding(dp(8), dp(8), dp(8), dp(8));
             pill.setTextColor(sel ? Color.parseColor("#090D16") : Color.parseColor("#CBD5E1"));
             pill.setBackground(makeCardDrawable(
                     sel ? theme.accent : Color.parseColor("#18FFFFFF"),
@@ -1074,7 +1075,7 @@ public class MainActivity extends Activity {
                 appFilterMode = mode;
                 renderDashboard();
             });
-            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
             if (i < 2) pLp.rightMargin = dp(8);
             filters.addView(pill, pLp);
         }

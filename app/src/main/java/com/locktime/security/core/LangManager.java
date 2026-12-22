@@ -93,7 +93,7 @@ public final class LangManager {
         put("apps_title", "Qurilma ilovalari va Xavfsizlik boshqaruvi", "Приложения устройства и управление защитой", "Device Apps & Security Control");
         put("apps_search_hint", "Ilova nomi yoki paket bo'yicha qidirish...", "Поиск по названию или пакету...", "Search app name or package...");
         put("filter_all", "Barchasi", "Все", "All");
-        put("filter_risky", "Xavfli/Shubhali", "Опасные", "Risky");
+        put("filter_risky", "Xavfli", "Опасные", "Risky");
         put("filter_locked", "Qulflangan", "Защищённые", "Locked");
         put("risk_danger", "XAVFLI", "ОПАСНО", "HIGH RISK");
         put("risk_warn", "SHUBHALI", "ПОДОЗР.", "SUSPICIOUS");
