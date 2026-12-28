@@ -122,12 +122,12 @@ public class SecurityPrefs {
     public String getSecretPin() {
         String raw = prefs.getString(KEY_SECRET_PIN, "");
         if (raw.isEmpty()) return "77";
-        String dec = KeystoreCrypto.decrypt(raw);
-        return dec.isEmpty() ? "77" : dec;
+        String dec = KeystoreCrypto.decryptOrNull(raw);
+        return dec; // null means encrypted pin exists but Keystore is currently unavailable
     }
 
     public void setSecretPin(String pin) {
-        prefs.edit().putString(KEY_SECRET_PIN, KeystoreCrypto.encrypt(pin)).apply();
+        prefs.edit().putString(KEY_SECRET_PIN, KeystoreCrypto.encrypt(pin)).commit();
     }
 
     public boolean hasMasterPin() {
@@ -307,9 +307,9 @@ public class SecurityPrefs {
         int attempts = getFailedAttempts() + 1;
         long cooldownUntil = prefs.getLong(KEY_COOLDOWN_UNTIL_ELAPSED, 0L);
         long now = SystemClock.elapsedRealtime();
-        if (attempts >= 15) {
+        if (attempts >= 15 && attempts % 5 == 0) {
             cooldownUntil = now + 300_000L; // 5 min
-        } else if (attempts >= 10) {
+        } else if (attempts >= 10 && attempts % 5 == 0) {
             cooldownUntil = now + 120_000L; // 2 min
         } else if (attempts >= 5 && attempts % 5 == 0) {
             cooldownUntil = now + 30_000L; // 30 sec

@@ -88,6 +88,22 @@ public final class AppSecurityScanner {
     private AppSecurityScanner() {
     }
 
+    public static AppAuditItem scanPackage(Context context, String pkg) {
+        if (pkg == null || pkg.isEmpty() || context.getPackageName().equals(pkg)) return null;
+        try {
+            PackageManager pm = context.getPackageManager();
+            PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS);
+            SecurityPrefs prefs = new SecurityPrefs(context);
+            return auditPackageInfo(
+                    pm, pi, prefs.getTrustedApps(),
+                    getActiveAdminPackages(context),
+                    getActiveAccessibilityPackages(context),
+                    true);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     public static ScanSummary scanAll(Context context, boolean includeSystem) {
         PackageManager pm = context.getPackageManager();
         String selfPkg = context.getPackageName();
@@ -103,100 +119,13 @@ public final class AppSecurityScanner {
         int suspicious = 0;
 
         for (PackageInfo pi : packages) {
-            ApplicationInfo ai = pi.applicationInfo;
-            if (ai == null) continue;
-            String pkg = pi.packageName;
-            if (selfPkg.equals(pkg)) continue;
-
-            boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
-                    || (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
-            if (isSystem && !includeSystem) continue;
-
-            String label;
-            try {
-                label = ai.loadLabel(pm).toString();
-            } catch (Exception e) {
-                label = pkg;
-            }
-
-            boolean hasLauncher = pm.getLaunchIntentForPackage(pkg) != null;
-            boolean isAdmin = activeAdmins.contains(pkg);
-            boolean isAccess = activeAccessibility.contains(pkg);
-            boolean unknownSource = !isSystem && isSideloaded(pm, pkg);
-
-            Set<String> grantedPerms = extractGrantedPermissions(pi);
-            boolean hasCam = grantedPerms.contains(Manifest.permission.CAMERA);
-            boolean hasMic = grantedPerms.contains(Manifest.permission.RECORD_AUDIO);
-            boolean hasLoc = grantedPerms.contains(Manifest.permission.ACCESS_FINE_LOCATION)
-                    || grantedPerms.contains(Manifest.permission.ACCESS_BACKGROUND_LOCATION);
-            boolean hasOverlay = grantedPerms.contains(Manifest.permission.SYSTEM_ALERT_WINDOW);
-            boolean hasSms = grantedPerms.contains(Manifest.permission.READ_SMS)
-                    || grantedPerms.contains(Manifest.permission.RECEIVE_SMS)
-                    || grantedPerms.contains(Manifest.permission.READ_CALL_LOG);
-            boolean hasInternet = grantedPerms.contains(Manifest.permission.INTERNET);
-            boolean hasInstallPkgs = grantedPerms.contains(Manifest.permission.REQUEST_INSTALL_PACKAGES);
-
-            int score = 0;
-            List<String> tags = new ArrayList<>();
-
-            if (isAdmin) {
-                score += 35;
-                tags.add("Device Admin");
-            }
-            if (isAccess) {
-                score += 35;
-                tags.add("Accessibility");
-            }
-            if (hasCam && hasMic && hasInternet) {
-                score += 25;
-                tags.add("Cam+Mic+Net");
-            } else {
-                if (hasCam && hasInternet) {
-                    score += 12;
-                    tags.add("Camera+Net");
-                }
-                if (hasMic && hasInternet) {
-                    score += 12;
-                    tags.add("Mic+Net");
-                }
-            }
-            if (hasSms && hasInternet) {
-                score += 22;
-                tags.add("SMS/Calls+Net");
-            }
-            if (hasLoc && hasInternet) {
-                score += 12;
-                tags.add("GPS+Net");
-            }
-            if (hasOverlay && hasInternet) {
-                score += 12;
-                tags.add("Overlay");
-            }
-            if (hasInstallPkgs && unknownSource) {
-                score += 18;
-                tags.add("Dropper/Installer");
-            }
-            if (!isSystem && !hasLauncher && (hasCam || hasMic || hasLoc || hasSms || isAdmin || isAccess)) {
-                score += 30;
-                tags.add("Hidden Icon");
-            }
-            if (unknownSource && score > 0) {
-                score += 15;
-                tags.add("Unknown APK");
-            }
-
-            if (trusted.contains(pkg)) {
-                score = Math.min(score, 15);
-            }
-
-            int clampedScore = Math.min(100, score);
-            int level = clampedScore >= 55 ? RISK_DANGEROUS : (clampedScore >= 25 ? RISK_SUSPICIOUS : RISK_SAFE);
-            if (level == RISK_DANGEROUS) highRisk++;
-            else if (level == RISK_SUSPICIOUS) suspicious++;
-
-            result.add(new AppAuditItem(
-                    pkg, label, isSystem, isAdmin, isAccess, hasLauncher, unknownSource,
-                    hasCam, hasMic, hasLoc, hasOverlay, hasSms, clampedScore, level, tags));
+            if (pi == null || selfPkg.equals(pi.packageName)) continue;
+            AppAuditItem item = auditPackageInfo(
+                    pm, pi, trusted, activeAdmins, activeAccessibility, includeSystem);
+            if (item == null) continue;
+            if (item.riskLevel == RISK_DANGEROUS) highRisk++;
+            else if (item.riskLevel == RISK_SUSPICIOUS) suspicious++;
+            result.add(item);
         }
 
         Collections.sort(result, (a, b) -> {
@@ -206,6 +135,107 @@ public final class AppSecurityScanner {
         });
 
         return new ScanSummary(result, result.size(), highRisk, suspicious);
+    }
+
+    private static AppAuditItem auditPackageInfo(PackageManager pm, PackageInfo pi,
+                                                 Set<String> trusted,
+                                                 Set<String> activeAdmins,
+                                                 Set<String> activeAccessibility,
+                                                 boolean includeSystem) {
+        ApplicationInfo ai = pi.applicationInfo;
+        if (ai == null) return null;
+        String pkg = pi.packageName;
+
+        boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                || (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
+        if (isSystem && !includeSystem) return null;
+
+        String label;
+        try {
+            label = ai.loadLabel(pm).toString();
+        } catch (Exception e) {
+            label = pkg;
+        }
+
+        boolean hasLauncher = pm.getLaunchIntentForPackage(pkg) != null;
+        boolean isAdmin = activeAdmins.contains(pkg);
+        boolean isAccess = activeAccessibility.contains(pkg);
+        boolean unknownSource = !isSystem && isSideloaded(pm, pkg);
+
+        Set<String> grantedPerms = extractGrantedPermissions(pi);
+        boolean hasCam = grantedPerms.contains(Manifest.permission.CAMERA);
+        boolean hasMic = grantedPerms.contains(Manifest.permission.RECORD_AUDIO);
+        boolean hasLoc = grantedPerms.contains(Manifest.permission.ACCESS_FINE_LOCATION)
+                || grantedPerms.contains(Manifest.permission.ACCESS_BACKGROUND_LOCATION);
+        boolean hasOverlay = grantedPerms.contains(Manifest.permission.SYSTEM_ALERT_WINDOW);
+        boolean hasSms = grantedPerms.contains(Manifest.permission.READ_SMS)
+                || grantedPerms.contains(Manifest.permission.RECEIVE_SMS);
+        boolean hasCallLog = grantedPerms.contains(Manifest.permission.READ_CALL_LOG);
+        boolean hasInternet = grantedPerms.contains(Manifest.permission.INTERNET);
+        boolean hasInstallPkgs = grantedPerms.contains(Manifest.permission.REQUEST_INSTALL_PACKAGES);
+
+        int score = 0;
+        List<String> tags = new ArrayList<>();
+
+        if (isAdmin) {
+            score += 38;
+            tags.add("Device Admin");
+        }
+        if (isAccess) {
+            score += 38;
+            tags.add("Accessibility");
+        }
+        if (hasCam && hasMic && hasInternet) {
+            score += 24;
+            tags.add("Cam+Mic+Net");
+        } else {
+            if (hasCam && hasInternet) {
+                score += 10;
+                tags.add("Camera+Net");
+            }
+            if (hasMic && hasInternet) {
+                score += 10;
+                tags.add("Mic+Net");
+            }
+        }
+        if (hasSms && hasInternet) {
+            score += 24;
+            tags.add("SMS+Net");
+        } else if (hasCallLog && hasInternet) {
+            score += 10;
+            tags.add("Calls+Net");
+        }
+        if (hasLoc && hasInternet) {
+            score += 10;
+            tags.add("GPS+Net");
+        }
+        if (hasOverlay && hasInternet) {
+            score += 10;
+            tags.add("Overlay");
+        }
+        if (hasInstallPkgs && unknownSource) {
+            score += 18;
+            tags.add("Dropper/Installer");
+        }
+        if (!isSystem && !hasLauncher && (hasCam || hasMic || hasLoc || hasSms || hasCallLog || isAdmin || isAccess)) {
+            score += 30;
+            tags.add("Hidden Icon");
+        }
+        if (unknownSource && (isAdmin || isAccess || hasSms || !hasLauncher || (hasCam && hasMic))) {
+            score += 14;
+            tags.add("Unknown APK");
+        }
+
+        if (trusted.contains(pkg)) {
+            score = Math.min(score, 15);
+        }
+
+        int clampedScore = Math.min(100, score);
+        int level = clampedScore >= 60 ? RISK_DANGEROUS : (clampedScore >= 35 ? RISK_SUSPICIOUS : RISK_SAFE);
+
+        return new AppAuditItem(
+                pkg, label, isSystem, isAdmin, isAccess, hasLauncher, unknownSource,
+                hasCam, hasMic, hasLoc, hasOverlay, (hasSms || hasCallLog), clampedScore, level, tags);
     }
 
     private static Set<String> extractGrantedPermissions(PackageInfo pi) {

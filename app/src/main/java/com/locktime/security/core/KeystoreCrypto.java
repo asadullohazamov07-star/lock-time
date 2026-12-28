@@ -41,12 +41,16 @@ public final class KeystoreCrypto {
         }
     }
 
-    public static String decrypt(String stored) {
+    /**
+     * Decrypts a stored secret. Returns null if the value was encrypted but cannot
+     * currently be decrypted (for example, Keystore unavailable during Direct Boot).
+     */
+    public static String decryptOrNull(String stored) {
         if (stored == null || stored.isEmpty()) return "";
         if (!stored.startsWith(PREFIX)) return stored;
         try {
             byte[] combined = Base64.decode(stored.substring(PREFIX.length()), Base64.NO_WRAP);
-            if (combined.length <= 12) return "";
+            if (combined.length <= 12) return null;
             byte[] iv = new byte[12];
             byte[] cipherBytes = new byte[combined.length - 12];
             System.arraycopy(combined, 0, iv, 0, 12);
@@ -57,7 +61,7 @@ public final class KeystoreCrypto {
             byte[] plainBytes = cipher.doFinal(cipherBytes);
             return new String(plainBytes, StandardCharsets.UTF_8);
         } catch (Exception e) {
-            return "";
+            return null;
         }
     }
 

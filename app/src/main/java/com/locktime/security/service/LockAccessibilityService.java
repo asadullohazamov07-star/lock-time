@@ -5,6 +5,7 @@ import android.media.AudioManager;
 import android.os.Build;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 import com.locktime.security.core.SecurityPrefs;
 
@@ -93,26 +94,75 @@ public class LockAccessibilityService extends AccessibilityService {
 
     private boolean isSelfTamperAttempt(String pkg, AccessibilityEvent event) {
         boolean isSettingsOrInstaller = pkg.contains("packageinstaller")
-                || "com.android.settings".equals(pkg);
+                || pkg.contains("settings")
+                || pkg.contains("phonemaster");
         if (!isSettingsOrInstaller) return false;
 
         String cls = event.getClassName() != null ? event.getClassName().toString() : "";
-        boolean isAdminOrUninstallScreen = cls.contains("DeviceAdmin")
+        boolean isSensitiveScreen = cls.contains("DeviceAdmin")
                 || cls.contains("Uninstall")
-                || cls.contains("InstalledAppDetails");
-        if (!isAdminOrUninstallScreen) return false;
+                || cls.contains("InstalledAppDetails")
+                || cls.contains("AppInfoDashboard")
+                || cls.contains("SpaActivity")
+                || cls.contains("SubSettings")
+                || cls.contains("Accessibility");
+        if (!isSensitiveScreen && !pkg.contains("packageinstaller")) return false;
 
         if (event.getText() != null) {
             for (CharSequence t : event.getText()) {
-                if (t != null) {
-                    String s = t.toString();
-                    if (s.contains("Lock Time") || s.contains("com.locktime.security")) {
-                        return true;
-                    }
+                if (t != null && matchesSelfTarget(t.toString())) {
+                    return true;
+                }
+            }
+        }
+
+        // Inspect active window text nodes (capped) for modern Android / HiOS settings pages
+        AccessibilityNodeInfo root = null;
+        try {
+            root = getRootInActiveWindow();
+            if (root != null) {
+                int[] visited = new int[]{0};
+                return searchNodeForSelf(root, 0, visited);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (root != null) {
+                try {
+                    root.recycle();
+                } catch (Exception ignored) {
                 }
             }
         }
         return false;
+    }
+
+    private boolean searchNodeForSelf(AccessibilityNodeInfo node, int depth, int[] visited) {
+        if (node == null || depth > 8 || visited[0] > 60) return false;
+        visited[0]++;
+
+        CharSequence txt = node.getText();
+        if (txt != null && matchesSelfTarget(txt.toString())) return true;
+
+        CharSequence desc = node.getContentDescription();
+        if (desc != null && matchesSelfTarget(desc.toString())) return true;
+
+        int childCount = Math.min(node.getChildCount(), 20);
+        for (int i = 0; i < childCount; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                boolean found = searchNodeForSelf(child, depth + 1, visited);
+                try {
+                    child.recycle();
+                } catch (Exception ignored) {
+                }
+                if (found) return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean matchesSelfTarget(String s) {
+        return s.contains("Lock Time") || s.contains("com.locktime.security");
     }
 
     private void dismissShade() {

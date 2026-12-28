@@ -1,6 +1,6 @@
 # Lock Time — Real-Time Dynamic Screen Lock & Device Security Suite
 
-**Lock Time** (`v1.2.0`) is a 100% standalone, offline-first Android lock screen and device security application whose PIN code dynamically changes in real time according to the device's system clock.
+**Lock Time** (`v1.3.0`) is a 100% standalone, offline-first Android lock screen and device security application whose PIN code dynamically changes in real time according to the device's system clock.
 
 Works **completely independently on the phone** — no PC, no USB cable, and no internet connection required (`INTERNET` permission is not requested).
 

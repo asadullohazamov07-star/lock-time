@@ -33,10 +33,8 @@ public final class TimePasswordEngine {
         String hh12 = String.format(Locale.US, "%02d", hour12);
         String mm = String.format(Locale.US, "%02d", minute);
         String dd = String.format(Locale.US, "%02d", day);
-        String extraPin = sanitizeDigits(prefs.getSecretPin());
-        if (extraPin.isEmpty()) {
-            extraPin = "77";
-        }
+        String rawSecret = prefs.getSecretPin();
+        String extraPin = rawSecret == null ? null : sanitizeDigits(rawSecret);
 
         switch (prefs.getFormulaMode()) {
             case MODE_HHMM_12:
@@ -44,11 +42,14 @@ public final class TimePasswordEngine {
             case MODE_MMHH_REV:
                 return mm + hh24;
             case MODE_PIN_PLUS_TIME:
-                return extraPin + hh24 + mm;
+                if (extraPin == null) return null;
+                return (extraPin.isEmpty() ? "77" : extraPin) + hh24 + mm;
             case MODE_TIME_PLUS_PIN:
-                return hh24 + mm + extraPin;
+                if (extraPin == null) return null;
+                return hh24 + mm + (extraPin.isEmpty() ? "77" : extraPin);
             case MODE_HOUR_PIN_MIN:
-                return hh24 + extraPin + mm;
+                if (extraPin == null) return null;
+                return hh24 + (extraPin.isEmpty() ? "77" : extraPin) + mm;
             case MODE_SHIFT_24:
                 return shiftDigits(hh24 + mm, prefs.getPinShift());
             case MODE_DATE_TIME:
@@ -62,7 +63,8 @@ public final class TimePasswordEngine {
     public static int getExpectedTimePinLength(SecurityPrefs prefs) {
         int mode = prefs.getFormulaMode();
         if (mode == MODE_PIN_PLUS_TIME || mode == MODE_TIME_PLUS_PIN || mode == MODE_HOUR_PIN_MIN) {
-            String extraPin = sanitizeDigits(prefs.getSecretPin());
+            String rawSecret = prefs.getSecretPin();
+            String extraPin = rawSecret == null ? "" : sanitizeDigits(rawSecret);
             return 4 + (extraPin.isEmpty() ? 2 : extraPin.length());
         }
         if (mode == MODE_DATE_TIME) {
@@ -74,6 +76,7 @@ public final class TimePasswordEngine {
     public static boolean matchesTimePassword(SecurityPrefs prefs, String candidate, Calendar now) {
         if (candidate == null) return false;
         String current = computeCurrentPassword(prefs, now);
+        if (current == null) return false;
         return constantTimeEquals(current, candidate);
     }
 

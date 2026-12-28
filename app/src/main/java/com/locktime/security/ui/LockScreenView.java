@@ -3,8 +3,10 @@ package com.locktime.security.ui;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ObjectAnimator;
+import android.app.Activity;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -82,6 +84,7 @@ public class LockScreenView extends FrameLayout {
     private boolean unlocking = false;
     private boolean appGateMode = false;
     private boolean appShieldMode = false;
+    private String shieldPkg = null;
     private String shieldCustomPrompt = null;
     private int currentDotCapacity = 4;
     private GradientDrawable keyNormalDrawable;
@@ -132,13 +135,22 @@ public class LockScreenView extends FrameLayout {
         resetInputState(false);
     }
 
-    public void setAppShieldMode(boolean shieldMode, String customPrompt) {
+    public void setAppShieldMode(boolean shieldMode, String pkg, String customPrompt) {
         this.appShieldMode = shieldMode;
+        this.shieldPkg = pkg;
         this.shieldCustomPrompt = customPrompt;
         if (badgeText != null) {
-            badgeText.setText(shieldMode ? "APP SHIELD" : "LOCK TIME");
+            badgeText.setText(shieldMode ? "APP SHIELD" : (appGateMode ? "APP LOCK" : (testMode ? "TEST LOCK" : "LOCK TIME")));
         }
         resetInputState(false);
+    }
+
+    public boolean isAppShieldMode() {
+        return appShieldMode;
+    }
+
+    public String getShieldPkg() {
+        return shieldPkg;
     }
 
     public void resetForNewLock() {
@@ -470,27 +482,42 @@ public class LockScreenView extends FrameLayout {
         return btn;
     }
 
+    @SuppressWarnings("deprecation")
     private boolean canShowBiometric() {
         if (!prefs.isBiometricEnabled() || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             return false;
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 BiometricManager bm = getContext().getSystemService(BiometricManager.class);
                 if (bm == null) return false;
                 return bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
                         == BiometricManager.BIOMETRIC_SUCCESS;
-            } catch (Exception e) {
-                return false;
+            } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                BiometricManager bm = getContext().getSystemService(BiometricManager.class);
+                if (bm == null) return false;
+                return bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS;
             }
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
-        return true;
     }
 
     private void launchBiometricPrompt() {
         if (unlocking || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return;
         if (prefs.getRemainingCooldownSeconds() > 0) {
             shakeDots();
+            return;
+        }
+        if (!(getContext() instanceof Activity)) {
+            Intent i = new Intent(getContext(), LockActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            i.putExtra(LockActivity.EXTRA_BIOMETRIC_ONLY, true);
+            try {
+                getContext().startActivity(i);
+            } catch (Exception ignored) {
+            }
             return;
         }
         String lang = prefs.getLang();
@@ -510,7 +537,7 @@ public class LockScreenView extends FrameLayout {
                             triggerSuccessUnlock(false, true);
                         }
                     });
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
     }
 

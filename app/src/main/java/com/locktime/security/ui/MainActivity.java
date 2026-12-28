@@ -29,6 +29,7 @@ import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -82,6 +83,8 @@ public class MainActivity extends Activity {
     private String appSearchQuery = "";
     private int appFilterMode = 0; // 0=All, 1=Risky, 2=Locked
     private LinearLayout appsListContainer;
+    private ScrollView mainScrollView;
+    private final int[] tabScrollY = new int[3];
 
     // Live dashboard widgets
     private TextView liveClockView;
@@ -103,6 +106,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         prefs = new SecurityPrefs(this);
         currentTab = getIntent().getIntExtra("open_tab", TAB_LOCK);
 
@@ -193,6 +197,9 @@ public class MainActivity extends Activity {
     }
 
     private void renderDashboard() {
+        if (mainScrollView != null) {
+            tabScrollY[currentTab] = mainScrollView.getScrollY();
+        }
         handler.removeCallbacks(liveTicker);
         rootContainer.removeAllViews();
         liveClockView = null;
@@ -217,15 +224,15 @@ public class MainActivity extends Activity {
         shell.addView(topArea, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        shell.addView(scroll, new LinearLayout.LayoutParams(
+        mainScrollView = new ScrollView(this);
+        mainScrollView.setFillViewport(true);
+        shell.addView(mainScrollView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(18), dp(6), dp(18), dp(32));
-        scroll.addView(content);
+        mainScrollView.addView(content);
 
         if (currentTab == TAB_LOCK) {
             content.addView(buildHeroCard(lang, theme));
@@ -242,6 +249,13 @@ public class MainActivity extends Activity {
             content.addView(buildSecurityLogsCard(lang, theme), cardMargins(dp(14)));
         } else {
             content.addView(buildAppsManagerCard(lang, theme));
+        }
+
+        final int restoreY = tabScrollY[currentTab];
+        if (restoreY > 0) {
+            mainScrollView.post(() -> {
+                if (mainScrollView != null) mainScrollView.scrollTo(0, restoreY);
+            });
         }
     }
 
@@ -271,6 +285,9 @@ public class MainActivity extends Activity {
             }
             tv.setOnClickListener(v -> {
                 if (currentTab != tabIdx) {
+                    if (mainScrollView != null) {
+                        tabScrollY[currentTab] = mainScrollView.getScrollY();
+                    }
                     currentTab = tabIdx;
                     if ((currentTab == TAB_SHIELD || currentTab == TAB_APPS) && cachedScan == null && !isScanning) {
                         runSecurityScanAsync();
@@ -293,7 +310,7 @@ public class MainActivity extends Activity {
         row.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView title = new TextView(this);
-        title.setText(LangManager.get(lang, "app_title") + "  v1.2");
+        title.setText(LangManager.get(lang, "app_title") + "  v1.3");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         title.setTextColor(Color.WHITE);
@@ -690,7 +707,8 @@ public class MainActivity extends Activity {
         card.addView(pinRow, prLp);
 
         EditText pinInput = new EditText(this);
-        pinInput.setText(prefs.getSecretPin());
+        String curSecret = prefs.getSecretPin();
+        pinInput.setText(curSecret == null ? "" : curSecret);
         pinInput.setHint(LangManager.get(lang, "secret_pin_hint"));
         pinInput.setHintTextColor(Color.parseColor("#64748B"));
         pinInput.setTextColor(Color.WHITE);
@@ -883,11 +901,20 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
         sbLp.topMargin = dp(12);
         scanBtn.setOnClickListener(v -> {
-            if (!isScanning) runSecurityScanAsync();
+            if (!isScanning) {
+                runSecurityScanAsync();
+                renderDashboard();
+            }
         });
         card.addView(scanBtn, sbLp);
 
-        if (cachedScan != null) {
+        if (isScanning) {
+            ProgressBar pb = new ProgressBar(this);
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+            pLp.gravity = Gravity.CENTER_HORIZONTAL;
+            pLp.topMargin = dp(12);
+            card.addView(pb, pLp);
+        } else if (cachedScan != null) {
             TextView summaryTv = new TextView(this);
             summaryTv.setText(LangManager.format(lang, "av_summary",
                     cachedScan.totalScanned, cachedScan.highRiskCount, cachedScan.suspiciousCount));
@@ -1093,11 +1120,18 @@ public class MainActivity extends Activity {
         if (appsListContainer == null) return;
         appsListContainer.removeAllViews();
 
-        if (cachedScan == null) {
+        if (cachedScan == null || isScanning) {
+            ProgressBar pb = new ProgressBar(this);
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+            pLp.gravity = Gravity.CENTER_HORIZONTAL;
+            pLp.topMargin = dp(14);
+            appsListContainer.addView(pb, pLp);
+
             TextView loading = new TextView(this);
             loading.setText(LangManager.get(lang, "av_scanning"));
+            loading.setGravity(Gravity.CENTER);
             loading.setTextColor(Color.parseColor("#94A3B8"));
-            appsListContainer.addView(loading, cardMargins(dp(12)));
+            appsListContainer.addView(loading, cardMargins(dp(8)));
             return;
         }
 
@@ -1114,7 +1148,7 @@ public class MainActivity extends Activity {
 
             appsListContainer.addView(buildAppAuditRow(item, lang, theme, false), cardMargins(dp(10)));
             added++;
-            if (added >= 60) break;
+            if (added >= 200) break;
         }
     }
 
@@ -1375,7 +1409,9 @@ public class MainActivity extends Activity {
                 now.get(Calendar.SECOND)));
 
         String currentPass = TimePasswordEngine.computeCurrentPassword(prefs, now);
-        if (pinRevealed) {
+        if (currentPass == null) {
+            livePasswordView.setText("••••");
+        } else if (pinRevealed) {
             livePasswordView.setText(currentPass);
         } else {
             StringBuilder masked = new StringBuilder();
@@ -1540,10 +1576,13 @@ public class MainActivity extends Activity {
     }
 
     private void startServiceCompat(Intent i) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(i);
-        } else {
-            startService(i);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(i);
+            } else {
+                startService(i);
+            }
+        } catch (Exception ignored) {
         }
     }
 

@@ -9,7 +9,9 @@ import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.TotalCaptureResult;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
@@ -22,7 +24,6 @@ import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -33,6 +34,10 @@ public final class IntruderCameraManager {
     private static volatile boolean capturing = false;
 
     private IntruderCameraManager() {
+    }
+
+    public static boolean isCapturing() {
+        return capturing;
     }
 
     public static File getIntrudersDir(Context context) {
@@ -76,16 +81,22 @@ public final class IntruderCameraManager {
         String frontId = findFrontCameraId(cm);
         if (frontId == null) return;
 
+        final int jpegOrientation = resolvePortraitJpegOrientation(cm, frontId);
         capturing = true;
         HandlerThread ht = new HandlerThread("LockTimeIntruderCam");
         ht.start();
         Handler bgHandler = new Handler(ht.getLooper());
 
+        final CameraDevice[] openCam = new CameraDevice[1];
+        final ImageReader reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 1);
+        final Runnable timeoutTask = () -> closeAll(openCam[0], reader, ht);
+        bgHandler.postDelayed(timeoutTask, 6000L);
+
         try {
-            ImageReader reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 1);
             cm.openCamera(frontId, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
+                    openCam[0] = camera;
                     reader.setOnImageAvailableListener(r -> {
                         Image img = null;
                         try {
@@ -105,6 +116,7 @@ public final class IntruderCameraManager {
                         } catch (Exception ignored) {
                         } finally {
                             if (img != null) img.close();
+                            bgHandler.removeCallbacks(timeoutTask);
                             closeAll(camera, reader, ht);
                         }
                     }, bgHandler);
@@ -120,37 +132,64 @@ public final class IntruderCameraManager {
                                                     camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
                                             req.addTarget(reader.getSurface());
                                             req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
-                                            req.set(CaptureRequest.JPEG_ORIENTATION, 270);
-                                            session.capture(req.build(), null, bgHandler);
+                                            req.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation);
+                                            session.capture(req.build(), new CameraCaptureSession.CaptureCallback() {
+                                                @Override
+                                                public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult res) {
+                                                }
+
+                                                @Override
+                                                public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {
+                                                    bgHandler.removeCallbacks(timeoutTask);
+                                                    closeAll(camera, reader, ht);
+                                                }
+                                            }, bgHandler);
                                         } catch (Exception e) {
+                                            bgHandler.removeCallbacks(timeoutTask);
                                             closeAll(camera, reader, ht);
                                         }
                                     }
 
                                     @Override
                                     public void onConfigureFailed(CameraCaptureSession session) {
+                                        bgHandler.removeCallbacks(timeoutTask);
                                         closeAll(camera, reader, ht);
                                     }
                                 }, bgHandler);
                     } catch (Exception e) {
+                        bgHandler.removeCallbacks(timeoutTask);
                         closeAll(camera, reader, ht);
                     }
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
+                    bgHandler.removeCallbacks(timeoutTask);
                     closeAll(camera, reader, ht);
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
+                    bgHandler.removeCallbacks(timeoutTask);
                     closeAll(camera, reader, ht);
                 }
             }, bgHandler);
         } catch (SecurityException | CameraAccessException e) {
-            capturing = false;
-            ht.quitSafely();
+            bgHandler.removeCallbacks(timeoutTask);
+            closeAll(null, reader, ht);
         }
+    }
+
+    private static int resolvePortraitJpegOrientation(CameraManager cm, String cameraId) {
+        try {
+            CameraCharacteristics cc = cm.getCameraCharacteristics(cameraId);
+            Integer sensorOrientation = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            if (sensorOrientation != null) {
+                return sensorOrientation % 360;
+            }
+        } catch (Exception ignored) {
+        }
+        return 270;
     }
 
     private static void trimOldPhotos(Context ctx, int keepMax) {
@@ -177,7 +216,7 @@ public final class IntruderCameraManager {
         }
     }
 
-    private static void closeAll(CameraDevice camera, ImageReader reader, HandlerThread ht) {
+    private static synchronized void closeAll(CameraDevice camera, ImageReader reader, HandlerThread ht) {
         try {
             if (camera != null) camera.close();
         } catch (Exception ignored) {

@@ -69,6 +69,26 @@ public final class LockOverlayManager {
         }
     }
 
+    public static void completeExternalBiometricUnlock(Context context) {
+        final Context appCtx = context.getApplicationContext();
+        MAIN_HANDLER.post(() -> {
+            SecurityPrefs prefs = new SecurityPrefs(appCtx);
+            prefs.resetFailedAttempts();
+            if (activeView != null && activeView.isAppShieldMode()) {
+                String pkg = activeView.getShieldPkg();
+                if (pkg != null) {
+                    synchronized (TEMP_UNLOCKED_APPS) {
+                        TEMP_UNLOCKED_APPS.add(pkg);
+                    }
+                }
+            } else {
+                prefs.setLocked(false);
+                prefs.addLog("log_unlock_bio", "");
+            }
+            hideImmediate();
+        });
+    }
+
     private static void showInternal(final Context context, final boolean testMode,
                                      final boolean resetInput, final boolean appShieldMode,
                                      final String shieldPkg, final String shieldPrompt) {
@@ -87,7 +107,7 @@ public final class LockOverlayManager {
             if (activeView != null && activeView.isAttachedToWindow()) {
                 applyImmersiveFlags(activeView);
                 if (resetInput) {
-                    activeView.setAppShieldMode(appShieldMode, shieldPrompt);
+                    activeView.setAppShieldMode(appShieldMode, shieldPkg, shieldPrompt);
                     activeView.resetForNewLock();
                 } else {
                     activeView.bringToFront();
@@ -98,16 +118,17 @@ public final class LockOverlayManager {
             }
 
             activeView = new LockScreenView(appCtx, testMode, usedMasterPin -> {
-                if (appShieldMode && shieldPkg != null) {
-                    synchronized (TEMP_UNLOCKED_APPS) {
-                        TEMP_UNLOCKED_APPS.add(shieldPkg);
+                if (activeView != null && activeView.isAppShieldMode()) {
+                    String pkg = activeView.getShieldPkg();
+                    if (pkg != null) {
+                        synchronized (TEMP_UNLOCKED_APPS) {
+                            TEMP_UNLOCKED_APPS.add(pkg);
+                        }
                     }
                 }
-                hide();
+                hideImmediate();
             });
-            if (appShieldMode) {
-                activeView.setAppShieldMode(true, shieldPrompt);
-            }
+            activeView.setAppShieldMode(appShieldMode, shieldPkg, shieldPrompt);
 
             WindowManager.LayoutParams lp = createLayoutParams(testMode);
             try {
@@ -159,18 +180,20 @@ public final class LockOverlayManager {
     }
 
     public static void hide() {
-        MAIN_HANDLER.post(() -> {
-            if (activeView != null) {
-                try {
-                    if (windowManager != null && activeView.isAttachedToWindow()) {
-                        windowManager.removeViewImmediate(activeView);
-                    }
-                } catch (Exception ignored) {
+        MAIN_HANDLER.post(LockOverlayManager::hideImmediate);
+    }
+
+    private static void hideImmediate() {
+        if (activeView != null) {
+            try {
+                if (windowManager != null && activeView.isAttachedToWindow()) {
+                    windowManager.removeViewImmediate(activeView);
                 }
-                activeView = null;
+            } catch (Exception ignored) {
             }
-            LockTimeApp.setOverlayShowing(false);
-        });
+            activeView = null;
+        }
+        LockTimeApp.setOverlayShowing(false);
     }
 
     public static void notifyTimeChanged() {

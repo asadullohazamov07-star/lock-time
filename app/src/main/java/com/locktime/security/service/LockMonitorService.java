@@ -31,6 +31,7 @@ import com.locktime.security.core.SecurityPrefs;
 import com.locktime.security.receiver.LockDeviceAdminReceiver;
 import com.locktime.security.receiver.ServiceRestartReceiver;
 import com.locktime.security.security.AppSecurityScanner;
+import com.locktime.security.security.IntruderCameraManager;
 import com.locktime.security.ui.MainActivity;
 
 import java.util.List;
@@ -58,16 +59,16 @@ public class LockMonitorService extends Service {
         @Override
         public void onCameraUnavailable(String cameraId) {
             if (prefs == null || !prefs.isSensorMonitorEnabled()) return;
-            if (prefs.isLocked()) return; // Ignore our own intruder selfie while locked
+            if (IntruderCameraManager.isCapturing()) return; // Ignore Lock Time's own intruder selfie
             long now = SystemClock.elapsedRealtime();
             if (now - lastCamAlertMs < 6_000L) return;
             lastCamAlertMs = now;
 
             String fg = LockAccessibilityService.getLastForegroundPackage();
             if (getPackageName().equals(fg)) return;
-            String label = resolveAppLabel(fg);
+            String label = fg.isEmpty() ? "Background / Unknown" : resolveAppLabel(fg);
             prefs.addLog("log_cam_sensor", label);
-            if (!fg.isEmpty() && !prefs.getTrustedApps().contains(fg) && !isTrustedSystemCamera(fg)) {
+            if (!prefs.getTrustedApps().contains(fg) && !isTrustedSystemCamera(fg)) {
                 postSilentAlert(LangManager.format(prefs.getLang(), "alert_cam_used", label), 3001);
             }
         }
@@ -85,9 +86,9 @@ public class LockMonitorService extends Service {
 
             String fg = LockAccessibilityService.getLastForegroundPackage();
             if (getPackageName().equals(fg)) return;
-            String label = resolveAppLabel(fg);
+            String label = fg.isEmpty() ? "Background / Unknown" : resolveAppLabel(fg);
             prefs.addLog("log_mic_sensor", label);
-            if (!fg.isEmpty() && !prefs.getTrustedApps().contains(fg) && !isTrustedSystemCamera(fg)) {
+            if (!prefs.getTrustedApps().contains(fg) && !isTrustedSystemCamera(fg)) {
                 postSilentAlert(LangManager.format(prefs.getLang(), "alert_mic_used", label), 3002);
             }
         }
@@ -185,13 +186,10 @@ public class LockMonitorService extends Service {
     private void inspectNewOrUpdatedApp(String pkg) {
         new Thread(() -> {
             try {
-                AppSecurityScanner.ScanSummary summary = AppSecurityScanner.scanAll(this, false);
-                for (AppSecurityScanner.AppAuditItem item : summary.items) {
-                    if (pkg.equals(item.packageName) && item.riskLevel >= AppSecurityScanner.RISK_SUSPICIOUS) {
-                        postSilentAlert(item.appName + " (" + String.join(", ", item.riskTags) + ")",
-                                3100 + Math.abs(pkg.hashCode() % 500));
-                        break;
-                    }
+                AppSecurityScanner.AppAuditItem item = AppSecurityScanner.scanPackage(this, pkg);
+                if (item != null && item.riskLevel >= AppSecurityScanner.RISK_SUSPICIOUS) {
+                    postSilentAlert(item.appName + " (" + String.join(", ", item.riskTags) + ")",
+                            3100 + Math.abs(pkg.hashCode() % 500));
                 }
             } catch (Exception ignored) {
             }
@@ -389,10 +387,15 @@ public class LockMonitorService extends Service {
     public static void ensureStarted(Context context) {
         Intent i = new Intent(context, LockMonitorService.class);
         i.setAction(ACTION_START);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(i);
-        } else {
-            context.startService(i);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(i);
+            } else {
+                context.startService(i);
+            }
+        } catch (Exception ignored) {
+            // Android 12+ may restrict background FGS starts when battery optimization is active;
+            // watchdog AlarmManager or next screen/user event will retry.
         }
     }
 
